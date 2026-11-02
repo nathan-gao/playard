@@ -1,0 +1,16 @@
+[package]
+name = "playard-common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# serde: the standard Rust (de)serialization framework. The `derive`
+# feature lets us write `#[derive(Deserialize)]` on a struct instead of
+# hand-writing the parsing logic.
+serde = { version = "1", features = ["derive"] }
+# A YAML parser that plugs into serde - this is what actually turns the
+# text in a profile.yaml file into our `Profile` struct.
+serde_yaml = "0.9"
+# Simple, ergonomic error handling (`anyhow::Result`, `.context(...)`)
+# instead of defining our own error enum right away.
+anyhow = "1"

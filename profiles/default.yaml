@@ -1,0 +1,59 @@
+# Example profile matching the schema in design.md §6.
+# Not wired up to any enforcement yet (M0) - this just proves parsing works:
+#   cargo run -p playard-cli -- --profile profiles/default.yaml -- echo hello
+
+static:
+  filesystem:
+    # "cwd rw, nothing else" cannot actually run anything - no dynamic
+    # linker, no libc, no shell. This is the minimum that can.
+    write:
+      - "."
+      - "/tmp"               # private, empty tmpfs - never the host's real /tmp (§5.7)
+      - "~/.claude"
+      - "~/.cargo/registry"
+    read:
+      - "/usr"
+      - "/lib"
+      - "/lib64"
+      - "/bin"
+      - "/etc/ssl"
+      - "/etc/passwd"
+      - "/etc/group"
+      - "/etc/nsswitch.conf"
+      - "/etc/ld.so.cache"
+      - "/etc/localtime"
+      - "~/.gitconfig"
+      - "~/.cargo"
+      - "~/.rustup"
+      - "/proc"                # NOT bind-mounted like the rest of this list -
+                                # grants Landlock permission for the fresh,
+                                # namespace-scoped procfs mounted separately;
+                                # needed for /dev/fd, /dev/stdin, bash process
+                                # substitution
+    # Read-WRITE device nodes - NOT under `read` (2>/dev/null needs write).
+    devices: [ "/dev/null", "/dev/tty", "/dev/urandom" ]
+    hide:
+      - "~/.ssh"
+      - "~/.aws"
+      - "/run"
+      - "/var/run"      # $XDG_RUNTIME_DIR lives under /run - not listed separately (design.md §6)
+  syscalls:
+    profile: coding-agent
+    on_violation: errno
+  # Extends the built-in default env allow-list (design.md §7.1). Empty
+  # here means "just the defaults, no extra credentials passed through."
+  env:
+    pass: []
+
+dynamic:
+  network:
+    default: deny
+    allow:
+      - host: api.anthropic.com
+        port: 443
+      - host: github.com
+        port: 443
+  resources:
+    pids_max: 512
+    memory_max: 4G
+    cpu_max: 200%
