@@ -1,0 +1,1110 @@
+# Playard — Design Document
+
+Status: **DRAFT — architecture settled through discussion. M0 (CLI + YAML
+profile parsing, no enforcement) is implemented and tested; M1 onward is
+not started.**
+
+## 1. Pitch
+
+```
+% playard -- claude
+% playard -- claude --resume
+% playard run --profile strict.yaml -- claude
+% playard ps
+% playard logs <session-id>
+% playard restart <session-id>
+```
+
+`playard -- <cmd> [args...]` wraps an arbitrary command, applies a YAML
+policy, and runs it with the user's TTY attached as if it weren't sandboxed
+— stdin/stdout/stderr, exit code, Ctrl-C, job control all behave normally.
+Sandboxing is invisible until the agent tries something the policy forbids.
+
+## 2. Goals / non-goals
+
+**Goals**
+- Confine filesystem access to an explicit allow-list via Landlock — in
+  principle "deny by default, only what's listed"; the actual shipped
+  default list (§6) grants more than bare cwd, because bare cwd can't
+  run anything (no linker, no libc, no shell).
+- Confine syscalls to what an agent and its subprocess tree actually need,
+  via seccomp-bpf.
+- Confine network access to an explicit destination allow-list (default:
+  deny all) via eBPF at the cgroup/connect hook — the one control
+  Landlock/seccomp can't express, and the reason this project touches eBPF
+  at all.
+- Give the user an audit trail of what the agent tried to do, denied or
+  not.
+- Support rule changes without restarting a running session, **wherever
+  the kernel actually allows it** (network, resource limits) — and be
+  explicit about the mechanisms where it doesn't (filesystem, syscalls).
+- Zero standing privilege when nothing is sandboxed: no permanently-running
+  root process.
+
+**Non-goals**
+- Not an interactive permission system. There is no "ask to allow this
+  one denied thing" prompt, and never will be — denied means denied, full
+  stop. The policy is a hard boundary decided *before* the agent runs,
+  not something negotiated with the agent mid-session. If the agent needs
+  more, a human edits the YAML and restarts; the sandbox itself doesn't
+  bargain.
+- Not a container runtime, no image management, no OCI compatibility.
+- Not cross-platform — Linux only, and a recent kernel (≥ 6.1) at that.
+- Not a VM/syscall-emulation sandbox (no gVisor/Firecracker-style
+  boundary) — namespaces + LSM + eBPF, not virtualization.
+- Not hardened against a cooperating local root attacker. Threat model is
+  a misbehaving/compromised *agent process*, not a hostile root user on
+  the same box.
+
+## 3. Threat model
+
+In scope — the agent (or anything it execs/spawns) attempting to:
+read files outside the project dir (SSH keys, cloud creds, other
+projects); write/delete outside the project dir; connect to anything not
+explicitly allow-listed (exfiltration, C2, calling home with secrets),
+**including reaching credential-bearing services through pathname UNIX
+sockets or inherited environment variables rather than TCP/IP** (§5.7 —
+`ssh-agent`, the Docker daemon socket, D-Bus, ambient tokens like
+`AWS_*`/`GITHUB_TOKEN` are all reachable this way and none of them go
+through the eBPF network layer at all); use syscalls irrelevant to a
+coding agent to attack the kernel or escape (`ptrace`, `mount`, raw
+sockets, module loading, re-entering/escaping namespaces); exhaust host
+resources (fork bomb, memory, disk).
+
+Named gap, not covered: **what the agent leaves behind.** A file the
+agent was allowed to write *during* a sandboxed session — `.git/hooks`,
+`core.hooksPath` in `.git/config`, `~/.claude/settings.json` if it
+supports hooks, a project's `.envrc` — can be executed with the user's
+*full, unsandboxed* privilege later, by something that trusts it and has
+no idea it was touched by a sandboxed process. M1's enforcement is
+scoped to the session; it says nothing about artifacts the session
+leaves behind for later, unsandboxed trust. See §13.
+
+Out of scope: kernel 0-days / LSM-bypassing exploits; a user who disables
+their own sandbox; supply-chain attacks on the agent binary itself (we
+sandbox what it does, not what it is).
+
+## 4. Architecture
+
+**No standing daemon.** Settled after working through the alternatives: a
+persistent root process sitting on the host whether or not anything is
+sandboxed is the wrong attack surface for a tool whose entire point is
+*reducing* blast radius. Everything that needs privilege is scoped to a
+single session's lifetime instead.
+
+**The diagram and §4.1 below are the M2+ picture — a privileged
+`playard-helper` the CLI `exec`s into, holding file capabilities.** M1
+does not have this at all: no helper binary, no capabilities, no
+`setcap`, no `exec` from the CLI into anything. M1 is one unprivileged
+binary doing its own `clone()`-based setup directly — see §7.1 for the
+actual M1 shape, and §10 for why there's no second binary until M2.
+This section describes where the architecture is *going*; don't read it
+as what M1 builds.
+
+```
+% playard -- claude
+   │
+   ▼
+┌─────────────────────────────────────────────────────────┐
+│ playard (CLI, unprivileged)                              │
+│  - parses args, loads YAML profile                        │
+│  - execs the privileged helper, passing: argv, cwd,         │
+│    profile, and its own stdin/stdout/stderr/tty fd            │
+└───────────────────────────┬───────────────────────────────┘
+                            │ exec (not fork — one process, caps via setcap)
+                            ▼
+┌─────────────────────────────────────────────────────────┐
+│ playard-helper (per-session, holds file capabilities:      │
+│  CAP_BPF, CAP_NET_ADMIN, CAP_SYS_ADMIN)                       │
+│  - creates cgroup, sets resource limits                        │
+│  - loads eBPF network-filter program if not already pinned       │
+│    in bpffs; attaches it to the cgroup; populates its map          │
+│    from the profile's network rules                                 │
+│  - creates a veth pair for the session's future netns, and runs       │
+│    a stub DNS resolver bound on the host-side veth end — this          │
+│    helper process stays in the HOST netns throughout, so it can         │
+│    actually reach the real internet to resolve names (§5.3)              │
+│  - builds mount namespace per profile (bind cwd rw, rest ro/hidden)       │
+│  - fork()s the child                                                        │
+│    child: unshare(NEWUSER|NEWPID|NEWNS|NEWNET|NEWIPC|NEWUTS) —                │
+│           only the CHILD moves into the fresh netns (plugged into              │
+│           the veth pair above, resolv.conf -> the veth's host-side               │
+│           address); landlock_restrict_self(), install seccomp filter,              │
+│           join cgroup, exec(claude ...)                                              │
+│  - parent (still the helper, in the host netns): waits on child                        │
+│    (Ctrl-C handled by shared process-group delivery, not manual         │
+│    forwarding - §7.3), watches the profile file (inotify) for             │
+│    network/resource rule changes and pushes live updates into                              │
+│    the BPF map / cgroup files / resolver allow-list                                          │
+│  - on child exit: writes final audit events, removes session state file,            │
+│    exits — all privilege gone, nothing left running                                    │
+└─────────────────────────────────────────────────────────┘
+```
+
+Why the helper does the fork/exec itself (rather than splitting setup
+across two unprivileged/privileged processes): namespaces, cgroup join,
+Landlock, and seccomp all have to happen in a strict order on *one*
+process tree right before exec. Splitting that across two processes means
+handing privileged resources (cgroup fd, program fd) across a socket
+mid-setup and reconciling partial failure in two places. One process doing
+it linearly is simpler and more obviously correct — which matters more
+here than usual, since getting this sequence right is the actual point of
+the exercise.
+
+Why `exec` from the CLI into the helper, not `fork`+something fancier:
+the CLI's only job is to resolve args/profile and then get out of the way;
+there's no reason for it to stay alive as a separate process once the
+helper has everything it needs, so a straight `execve()` replacing the CLI
+process with the helper is simplest.
+
+### 4.1 Privilege: file capabilities, not setuid, not sudo
+
+The helper binary carries Linux file capabilities, set once at install
+time:
+
+```
+sudo setcap cap_bpf,cap_net_admin,cap_sys_admin+eip /usr/local/bin/playard-helper
+```
+
+This is a one-time manual step (documented, not automated for this
+project). After that, `playard -- claude` just runs — no `sudo` per
+invocation, and the capability grant is scoped to exactly what's needed
+rather than full root (as classic setuid-root would give), so a bug in the
+helper doesn't hand out the whole machine.
+
+### 4.2 Future: optional unprivileged collector
+
+Not built now. If cross-session, real-time behavior correlation ever
+becomes interesting (as opposed to the historical/offline audit the
+per-session model already supports — see §9), it's a separate,
+**unprivileged** long-running process that tails the shared audit event
+store or receives a stream from session helpers. It never touches
+eBPF/cgroups/root, so adding it later doesn't change the privilege model
+above at all — purely additive.
+
+## 5. Security mechanisms
+
+### 5.1 Filesystem — Landlock
+
+Unprivileged (`landlock_create_ruleset` + `landlock_restrict_self`,
+kernel ≥ 5.13). The governing principle is deny-by-default: cwd gets
+rw+create+remove, everything else gets nothing unless a profile entry
+grants it — but "nothing else" is the *policy*, not a claim that the
+shipped default profile (§6) grants literally nothing beyond cwd; it
+grants the minimum additional set that's actually needed to run
+anything at all (linker, libc, shell). Mount namespace does double duty: things that shouldn't even be
+*visible* (e.g. `~/.ssh`, `~/.aws`) are kept out of the mount namespace
+entirely rather than merely access-denied — concretely, for M1, by
+over-mounting each `hide` path with an empty tmpfs, not by rebuilding the
+root via `pivot_root` (more machinery than this milestone needs); things
+that should be present-but-read-only (`/usr`, `/etc`, toolchains) are
+bind-remounted `ro`, with Landlock as the belt-and-suspenders layer on
+top.
+
+**Landlock's ABI varies by kernel, and our floor (6.1) only gets ABI
+v2.** Coverage is added incrementally: v2 (6.1) covers the base
+filesystem operations; v3 (6.2) adds `truncate(2)`; v4 (6.7) adds TCP
+bind/connect; v5 (6.10) adds `ioctl`; v6 (6.12) adds scoped signals and
+abstract unix sockets. At our floor, Landlock does **not** check
+`truncate(2)` — so every `read` entry must *also* be a read-only bind
+mount (§7.1), not just a Landlock read rule, or a bare `truncate()` call
+would slip through uncaught by either layer. Use the `landlock` crate's
+best-effort mode (degrades gracefully on an older kernel instead of
+failing outright) and print the actually-enforced ABI version at startup
+— a denial that "should" have been caught is debuggable then, instead of
+mysterious.
+
+**Ratchet, not updatable**: `landlock_restrict_self()` only ever adds
+restriction and only to the calling process — there's no syscall for an
+external process to loosen *or even tighten* another process's ruleset.
+So this is fixed for the life of a session, set once right before exec.
+Changing fs rules requires `playard restart`.
+
+### 5.2 Syscalls — seccomp-bpf
+
+Default-deny allow-list for what a coding agent + its typical subprocess
+tree needs (shell, git, language toolchains). Denied: `ptrace`,
+`mount`/`umount2`, `pivot_root`, `reboot`, `init_module`, `keyctl`, `bpf`,
+`unshare`/`setns`/`clone` with namespace flags, raw sockets,
+`process_vm_readv`/`process_vm_writev` (cross-process memory access — no
+reason a coding agent needs this, and it's a direct route to reading a
+sibling process's secrets), `io_uring_setup`/`io_uring_enter`/
+`io_uring_register` (io_uring queues many file/socket operations through
+a shared ring buffer behind a single syscall; once submitted, those
+sub-operations aren't separate syscalls, so they'd slip past a filter
+that only ever sees `io_uring_enter` itself — denying setup outright is
+the standard mitigation) — the escape-hatch syscalls that would
+otherwise let a child undo the confinement §5.5 relies on.
+
+**`clone3` can't be filtered the way `clone` can, so it's denied
+outright.** `clone`'s namespace flags are plain integer arguments,
+directly inspectable by a seccomp filter. `clone3`'s flags live inside a
+`struct clone_args`, passed by pointer — and a plain seccomp-bpf filter
+has **no instruction capable of dereferencing any pointer argument at
+all**. That's a flat limitation of the instruction set, not a race to
+guard against; it's not that reading the struct is risky (a TOCTOU
+hazard, like a *separate* userspace broker reading traced-process memory
+would face), it's that reading it is simply not an operation the filter
+can perform, full stop. So "deny `clone` with namespace flags" has no
+`clone3` equivalent to write, and the fix is to return `ENOSYS` for
+`clone3` unconditionally instead. glibc already falls back to the older
+`clone` when `clone3` isn't available, and `clone`'s flags *are*
+filterable, so nothing real is lost.
+
+**`ioctl(fd, TIOCSTI/TIOCLINUX, ...)` is denied too — a terminal-input-
+injection escape, not a gap we're choosing to accept.** The sandboxed
+process shares the user's real terminal (§1's "feels unsandboxed" goal
+depends on that). `TIOCSTI` pushes bytes directly into the terminal's
+input queue, to be read back out by whatever controls that terminal
+next — including the user's own shell, after the sandbox exits. That's
+enough for a sandboxed process to effectively type commands into the
+user's shell (the mechanism behind bubblewrap's CVE-2017-5226). A kernel
+`sysctl` (`dev.tty.legacy_tiocsti`) can disable this globally, but only
+from kernel 6.2 — our floor is 6.1, so it can't be relied on, and the
+specific `ioctl` request codes are denied directly instead. (Like
+`clone`'s flags and unlike `clone3`'s struct, `ioctl`'s request argument
+is a plain integer in a register — filterable cleanly, no TOCTOU issue.)
+A dedicated pty allocated and proxied by the parent would close this
+more thoroughly; that's real future work, not done for M1 (§13).
+
+**`memfd_create` is allowed, not denied** — decided, not left open. The
+case for denying it was "fileless exec is a way to run a payload
+Landlock can't see," which is true, but our threat model already
+assumes the agent can run arbitrary code it was given — that's the
+premise of sandboxing it at all — so fileless exec isn't a new
+*escalation* the way cross-process memory access or a PID-namespace
+escape would be. Denying it also has a real cost: runtimes a coding
+agent's subprocess tree might touch (Electron/Chromium, some JIT
+engines) use `memfd_create` for normal operation, and blocking it can
+break them outright for no corresponding security gain in *this* threat
+model. Allowed.
+
+**Same ratchet as Landlock**: filters stack per-thread, inherited through
+fork/exec, can only be added to from *inside* the process, never updated
+from outside. Fixed at session start; `playard restart` to change.
+
+Built with a seccomp-BPF crate (`seccompiler` or `libseccomp` bindings) —
+a different BPF subsystem from the eBPF used for networking below; no
+overlap in tooling.
+
+### 5.3 Network — eBPF (`cgroup/connect4`, `connect6`)
+
+Default: deny all outbound. Profile allow-list resolves to
+`(addr, port)` entries in a `BPF_MAP_TYPE_HASH` keyed by cgroup id, read
+by a small `cgroup/connect4`/`connect6` program attached to the session's
+cgroup. One program instance (loaded once, pinned in bpffs, reused across
+every session via `BPF_OBJ_GET` — no re-verification cost after the
+first-ever run on a box) serves every session; each session just owns its
+own map entries.
+
+**This is the one layer that genuinely hot-reloads**: map updates
+(`BPF_MAP_UPDATE_ELEM`) take effect on the next `connect()` from any
+process in the cgroup — including children — with no restart. Revoking an
+entry blocks new connects; already-open sockets are left alone for v1 (no
+forced teardown — see §13).
+
+A `BPF_MAP_TYPE_RINGBUF` records each allow/deny decision for the audit
+log, drained by the helper while the session is alive.
+
+Rust side: `aya` + `aya-ebpf` — pure-Rust eBPF load/attach and kernel-side
+program, no C toolchain / libbpf-sys dependency.
+
+**Hostname-vs-IP, solved by owning DNS, not by guessing at `connect()`
+time.** `connect()` only ever sees an IP — the hostname is already gone by
+the time either an eBPF hook or any other connect-time mechanism could see
+the call. Pre-resolving once at session start and hoping the IP doesn't
+rotate isn't good enough, so instead the sandbox's netns gets no real DNS
+server at all: `resolv.conf` inside points at the helper's stub resolver
+(§4, reached over the veth pair, since the child's netns has its own
+loopback distinct from the helper's). When the agent resolves
+`api.anthropic.com`:
+
+1. The query lands on the helper's stub resolver (the helper is still in
+   the host netns, so it has real connectivity to do the actual lookup).
+2. The resolver checks the hostname against `network.allow`. Not allowed
+   → `NXDOMAIN`, no IP is ever handed back.
+3. Allowed → the resolver performs the real upstream lookup and, in the
+   same moment it learns the answer, writes that exact IP into the
+   session's eBPF map — *before* returning the answer to the agent.
+4. The agent's subsequent `connect()` to that IP matches what the
+   resolver just injected. No polling, no staleness window: the map entry
+   and the answer the agent received are written by the same process in
+   the same instant.
+
+This also forecloses the obvious bypass attempt: hardcoding a raw IP
+instead of going through DNS doesn't work either, because an IP only ever
+enters the map by passing through this resolver — an unresolved IP is
+simply not present, and the default is deny.
+
+### 5.4 Resource limits — cgroups v2
+
+`pids.max`, `memory.max`, `cpu.max` from the profile. Plain file writes,
+no eBPF, no kernel ratchet — **this is why it joins network in the
+hot-reload bucket**: nothing stops the helper from rewriting these files
+on a live cgroup while the session runs, loosen or tighten, any time the
+profile file changes.
+
+### 5.5 Namespaces
+
+`CLONE_NEWUSER|NEWPID|NEWNS|NEWNET|NEWIPC|NEWUTS` — the same set of
+flags in both milestones, but created differently depending on which:
+
+- **M1 (§7.1)**: outer calls `clone()` directly with these flags; the
+  returned child is placed into all of them from birth, already as
+  PID 1 of the new PID namespace. Outer itself never enters any of
+  them — it stays in every one of the host's original namespaces the
+  whole time, by construction, not by care taken to avoid leaving them.
+- **M2+ (§7.2, unchanged by this revision)**: the helper `fork()`s, and
+  the *child* calls `unshare()` with these flags, not the helper itself.
+  `unshare()` moves the *calling* process into any new namespace it
+  creates, so if the helper called this directly it would lose its own
+  route to the real internet — and it needs that route to run the DNS
+  resolver in §5.3. So the helper stays in the host netns for the whole
+  session; only the forked child ends up in the fresh, isolated one,
+  connected to the helper via the veth pair from §4.
+
+Both shapes land on the same invariant — the thing that needs to stay
+in the host's namespaces (outer in M1, the helper in M2+) never enters
+the new ones, and the thing that gets sandboxed is placed into all of
+them together, not split across separate calls.
+
+Real connectivity is mediated entirely by §5.3's eBPF layer plus the
+stub resolver, so a bug in one doesn't bypass the other (defense in
+depth: netns escape still has eBPF to answer to, and vice versa).
+
+Inherited automatically through fork/exec, same as the seccomp
+filter stack and the Landlock ruleset — which is also *why* "every child
+process is in scope" isn't something that has to be separately engineered:
+a child can't shed any of namespaces, seccomp, or Landlock, and can't move
+itself out of the cgroup without `CAP_SYS_ADMIN` it won't have. The denied
+syscall list in §5.2 is what makes that hold (no `setns`/`unshare`/mount
+tricks to undo it).
+
+Rootless requirement: unprivileged user namespaces need to be enabled on
+the host — checked at startup, with a clear error message if not. Two
+independent things can disable them, and both are worth checking rather
+than just the obvious one: the `kernel.unprivileged_userns_clone` sysctl
+(or no such restriction at all, which is the kernel default), *and*
+AppArmor's `kernel.apparmor_restrict_unprivileged_userns` (on by default
+on Ubuntu 23.10+), which can block unprivileged user namespace creation
+(whether via `unshare()` or `clone(CLONE_NEWUSER)`) even when the sysctl
+above says it's fine. Print one startup line with
+the kernel version, the enforced Landlock ABI (§5.1), and seccomp
+availability — cheap, and turns "why didn't this work on my machine" into
+something answerable from the first line of output instead of a guess.
+
+### 5.6 Profile integrity — the policy can't be inside its own blast radius
+
+`--profile` paths are resolved relative to cwd, and cwd is rw by
+default — so without a check, the agent could simply rewrite its own
+policy file mid-session. At startup:
+
+- Canonicalize the profile path (resolve symlinks) before using it for
+  anything else, so a symlink swap can't launder around the next check.
+- Refuse to start if **any `write` path is the canonicalized profile
+  path, or an ancestor of it, or an ancestor of (or equal to)
+  `~/.config/playard`** — one general check rather than two narrower
+  ones. This single rule also covers cwd `== $HOME` (an ancestor of
+  `~/.config/playard`) and cwd `== /` (an ancestor of everything)
+  automatically, with no special-casing needed for either.
+- An explicit override (`--allow-unsafe-cwd`) can bypass this for a
+  deliberate one-off; nothing bypasses it silently.
+
+### 5.7 Named sockets and ambient credentials — gaps a destination-based model doesn't cover
+
+§5.1 confines filesystem *paths*; §5.3 confines network *destinations*.
+Two real ways to reach a credential fall into neither of those two
+buckets specifically (not into any of §5.2/§5.4/§5.5 either, which are
+their own separate categories — syscalls, resource limits, and process
+isolation, none of them path- or destination-shaped), and M1's design
+didn't originally account for either:
+
+**Pathname UNIX sockets.** A socket bound to a filesystem path (not
+`connect()`-ing out over IP) is reached by a plain path lookup, the same
+as opening a file — but it isn't a regular file read/write, and nothing
+in §5.1–§5.3 was written with it in mind. Left alone, the sandbox's
+mount namespace (host root, with holes punched — see §13's longer-term
+note) still contains real, live sockets: `/var/run/docker.sock`
+(effectively host root, if reachable — the Docker daemon will do
+whatever it's asked), `$SSH_AUTH_SOCK` (authenticate as the real user
+via `ssh-agent`, even though `~/.ssh` itself is hidden), and whatever's
+under `/run/user/<uid>/` (D-Bus session bus, etc.). This also means
+M1's "network is fail-closed because the netns only has loopback" claim
+(§11) was incomplete — these sockets are a path into real services that
+has nothing to do with the network namespace at all. Fix: mount a
+**private, empty tmpfs** on `/tmp` (not a bind-mount of the host's real
+`/tmp` — the current default profile's `write` entry for `/tmp` is
+provisioned this way, not by exposing the host's), and over-mount `/run`
+and `/var/run` with empty tmpfs the same way `hide` entries already are
+(§5.1) — added to the default profile's `hide` list, not a new
+mechanism. (`$XDG_RUNTIME_DIR` isn't listed separately: by convention it
+lives under `/run/user/<uid>`, already inside `/run`, so a distinct
+entry would be pure redundancy — and worse, it would silently assume
+profile paths support environment-variable expansion, which §6 settles
+explicitly: they don't, only `~` does. `/var/run` is itself usually just
+a symlink to `/run` on modern (systemd-based) systems; kept as its own
+entry anyway for hosts where that's not the case.)
+
+**Ambient credentials in the inherited environment.** `SSH_AUTH_SOCK`,
+`DBUS_SESSION_BUS_ADDRESS`, `AWS_*`, `GITHUB_TOKEN`, and similar are
+exactly the "just put it in an env var" exposure already named as a real,
+accepted gap for the agent's *primary* credential (nothing here
+retracts that) — but variables the agent never needed in the first
+place shouldn't be handed to it by default just because the invoking
+shell happened to have them set. Fix: the child's environment is built
+from an allow-list before `exec`, not inherited wholesale; the socket
+paths above getting hidden makes some of these moot anyway (no socket
+there to use even if the path leaked), but the variable itself
+shouldn't leak either.
+
+## 6. YAML rule schema
+
+Top-level split by whether the kernel actually lets it change on a
+running session (§5) — not a convention to remember, a structural
+property: the `static`/`dynamic` nesting is enforced by the Rust types
+(each with `#[serde(deny_unknown_fields)]`), so putting `network:` under
+`static:` is a parse error, not a silent no-op.
+
+**Path expansion is `~` only, and nothing else — stated explicitly here
+because it never was before.** `~` expands to the invoking user's home
+directory at profile-load time; that's the entire expansion rule.
+Arbitrary `$VAR` references (as `$XDG_RUNTIME_DIR` was, in an earlier
+draft of this file) are **not** supported — not a missing feature so
+much as scope not worth opening: it would mean deciding which
+environment the expansion runs against, what happens when a referenced
+variable is unset, and so on, for a case (`$XDG_RUNTIME_DIR`) that
+turned out to be redundant with `/run` anyway once looked at closely.
+
+**`on_violation`'s options were wrong in an earlier draft.** `log`
+sounded like a deny mode but isn't one: `SECCOMP_RET_LOG` *allows* the
+syscall to execute and only records that it happened — a profile that
+set `on_violation: log` as a default wasn't denying anything, directly
+contradicting §2's "denied means denied" non-goal without anyone
+noticing. The corrected set: `errno` (deny with an error, the default),
+`kill` (terminate on the first violation), or `log_and_allow` — which
+does exactly what it says, and prints a startup warning that the sandbox
+is not actually enforcing syscalls, so choosing it is a visible,
+deliberate act rather than a silent default.
+
+```yaml
+# ~/.config/playard/rules/default.yaml
+
+static:                     # Landlock + seccomp — read once at session start.
+                             # Edit, then `playard restart <session>` to apply.
+  filesystem:
+    # "cwd rw, nothing else" (an earlier draft's literal default) cannot
+    # actually run anything - no dynamic linker, no libc, no shell. This
+    # is the minimum that can.
+    write:
+      - "."
+      - "/tmp"                # private, empty tmpfs - never the host's real /tmp (§5.7)
+      - "~/.claude"            # the agent's own state dir
+      - "~/.cargo/registry"     # cargo needs to write here even for cached deps
+    read:
+      - "/usr"
+      - "/lib"
+      - "/lib64"
+      - "/bin"
+      - "/etc/ssl"
+      - "/etc/passwd"          # git/getpwuid() fallbacks
+      - "/etc/group"
+      - "/etc/nsswitch.conf"
+      - "/etc/ld.so.cache"
+      - "/etc/localtime"
+      - "~/.gitconfig"         # git needs user.name/user.email to commit
+      - "~/.cargo"
+      - "~/.rustup"
+      - "/proc"                # NOT bind-mounted like the others (§7.1 excludes
+                                # it from that loop) - this grants Landlock
+                                # permission for the fresh, namespace-scoped
+                                # procfs mounted separately, safe to read
+                                # broadly since it only shows this sandbox's own
+                                # processes; needed for /dev/fd, /dev/stdin, and
+                                # bash process substitution to work at all
+    # Read-write device nodes - these are NOT regular files, and it's a
+    # real bug to put them under plain `read` (seen in an earlier draft):
+    # `2>/dev/null` needs to *write* to /dev/null, so a read-only grant
+    # breaks it outright. Kept as a separate category rather than folded
+    # into `write` because these are always-present host device nodes,
+    # not writable project paths.
+    devices: [ "/dev/null", "/dev/tty", "/dev/urandom" ]
+    # Never mounted into the namespace at all - empty tmpfs over-mount,
+    # same mechanism for all of these (§5.1, §5.7). /run and /var/run
+    # close the pathname-socket gap (docker.sock, ssh-agent, D-Bus) that
+    # plain path-hiding of ~/.ssh/~/.aws alone doesn't address -
+    # $XDG_RUNTIME_DIR isn't listed separately: it's already under /run.
+    hide:
+      - "~/.ssh"
+      - "~/.aws"
+      - "/run"
+      - "/var/run"
+
+  syscalls:
+    profile: coding-agent
+    on_violation: errno          # errno (default) | kill | log_and_allow
+
+  # Environment allow-list for the agent's exec (§5.7, §7.1). Static,
+  # like filesystem/syscalls above: the environment is built once, right
+  # before exec, not something a running session can have pushed into it.
+  env:
+    # Extends the built-in default list (PATH, HOME, USER, SHELL, TERM,
+    # COLORTERM, LANG, LC_*, TZ - §7.1's implementation notes) rather than
+    # replacing it. Credentials (ANTHROPIC_API_KEY and similar) are never
+    # passed unless named here explicitly - see §7.1's open question
+    # about whether that breaks zero-config for Claude Code specifically.
+    pass: []
+
+dynamic:                    # eBPF map + cgroup files — watched live; edits apply
+                             # immediately to any running session on this profile.
+  network:
+    default: deny
+    allow:
+      - host: api.anthropic.com
+        port: 443
+      - host: github.com
+        port: 443
+
+  resources:
+    pids_max: 512
+    memory_max: 4G
+    cpu_max: 200%
+```
+
+Quick one-off overrides without editing a file:
+`playard --allow-net github.com:443 --allow-write /tmp/scratch -- claude`.
+These are additive only — they can grant more than the profile file
+does, but can never override a `hide` entry. A hidden path stays hidden
+regardless of what's passed on the command line; there's no flag that
+un-hides something, by design.
+
+## 7. Session lifecycle
+
+### 7.1 M1 process tree and setup order
+
+M1 needs **three processes in the chain, not four — a previous draft
+had more than the constraints actually require.** Two real constraints
+remain, and critically, neither of them needs an extra process once the
+right syscall is used to create the child:
+
+- A PID namespace needs a dedicated, long-lived PID 1 that isn't the
+  agent itself. If the agent were PID 1: it would inherit a kernel-level
+  quirk (`pid_namespaces(7)`) where a namespace's PID 1 is immune to any
+  signal with default disposition unless it installs its own handler —
+  surprising for a process that never asked for that. More concretely,
+  it would also inherit PID 1's *orphan-reaping* responsibility (every
+  orphaned descendant in a PID namespace reparents to that namespace's
+  PID 1) — a coding-agent CLI was never written to be a correct init,
+  and real zombie processes would accumulate from any multi-generation
+  subprocess tree it spawns (a pipeline where an intermediate stage
+  exits before a later one, say).
+- Once a process's uid is mapped to itself (not `0` — reasoning below),
+  a later `execve` **clears the namespace-relative capabilities** that
+  mapping is tied to. Those capabilities are exactly what the
+  mount/Landlock setup needs (`mount()` inside a fresh mount namespace
+  needs `CAP_SYS_ADMIN` relative to that namespace) — so PID 1 can't
+  exec before doing its mounts, only after.
+
+What's *not* a real constraint, once `clone()` is used directly instead
+of `unshare()`-then-`fork()`: a previous draft needed an extra re-exec'd
+process purely to dodge `unshare(CLONE_NEWUSER)`'s rule that *its own*
+caller must be single-threaded. That specific rule is tied to
+`unshare()`, because `unshare()` mutates the *calling* task's own
+namespace membership in place — genuinely unsafe with other threads of
+the same process still running, which is exactly why all threads of a
+process are required to share one user namespace. `clone(CLONE_NEWUSER
+| CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC |
+CLONE_NEWUTS | SIGCHLD)` doesn't have *that* problem: it creates a
+wholly new, separate task placed into the new namespaces from birth,
+never touching the parent's own namespace membership. So the re-exec
+that existed solely to satisfy `unshare()`'s rule is gone.
+
+**But outer still has to stay single-threaded in M1 — for a different,
+unrelated reason that a previous draft lost track of while fixing the
+first one.** `clone()` (like `fork()`) only carries the *calling
+thread* into the new child; any other thread of a multithreaded outer
+simply doesn't exist in PID 1. If some other thread happened to be
+holding, say, the heap allocator's lock at the exact instant `clone()`
+ran, that lock is stuck forever from PID 1's point of view — and PID 1
+does substantial allocating work (mounts, Landlock, seccomp setup, all
+ordinary Rust code) before its own exec, non-async-signal-safe the
+whole way. This is the general fork-into-a-new-process hazard, and it's
+entirely independent of which namespace flags are involved or which
+syscall creates the child — `clone()` doesn't avoid it the way it
+avoids `unshare()`'s own threading rule. So: one constraint genuinely
+disappeared (no re-exec needed), one didn't (outer single-threaded) —
+conflating the two into "multithreaded is fine now" would have been a
+real mistake.
+
+```
+playard (outer — stays in ALL the host's original namespaces, the whole
+  time; this is what the shell waits on)
+  │ clone(CLONE_NEWUSER|NEWPID|NEWNS|NEWNET|NEWIPC|NEWUTS|SIGCHLD) — the
+  │ returned child is immediately PID 1 of a brand-new PID namespace
+  │ writes the child's /proc/<pid>/{setgroups,uid_map,gid_map} from
+  │ outside (the child hasn't done anything privileged-dependent yet,
+  │ so there's nothing racy about outer doing this before signaling
+  │ the child to proceed, over a pipe both ends already hold)
+  │ waits on PID 1, relays SIGTERM/SIGHUP, propagates exit status (§7.3)
+  ▼
+PID 1 (not a re-exec'd binary — just the child-side return of the same
+  clone() call, continuing in the SAME running process image; no
+  privilege split, no separate binary, see §10)
+  │ blocks on the pipe until outer signals the uid/gid maps are written
+  │ mounts → bring up lo → Landlock → seccomp, all WITHOUT exec'ing (the
+  │ namespace-relative capabilities from clone() are still in effect for
+  │ every syscall here, precisely because nothing has exec'd yet)
+  │ forks the agent, reaps zombies in a waitpid loop
+  ▼
+claude (the agent — exec'd by PID 1, filtered env per §5.7)
+```
+
+**Side benefit, not just a simplification**: outer never leaves the
+host's namespaces in this design — it only ever creates a *child* that
+goes into new ones. That's exactly the shape the M2 helper needs anyway
+(it has to stay in the host netns to run the DNS resolver — §5.5). M1
+growing into M2 becomes outer gaining *more responsibilities*
+(cgroup/eBPF setup before the `clone()`), not a restructuring of the
+process tree.
+
+Setup order still matters — several of these syscalls would themselves
+be blocked if the seccomp filter went on too early:
+
+1. Before anything else, outer creates a pipe (both ends held by the
+   one, still-single-threaded outer process). Then outer calls
+   `clone()` with the flags above. The syscall returns twice, as
+   `fork()` does: once in outer (with the child's pid), once in the new
+   child (PID 1 of the new namespace) — both continuations are the same
+   compiled binary, no exec involved at this step, and each now holds
+   its own copy of both pipe ends (inherited from before the `clone()`).
+2. PID 1's first action is to close **its own inherited copy** of the
+   pipe's write end, then block reading the read end. The pipe is
+   created before `clone()`, so both outer and PID 1 start out holding
+   a copy of both ends — if PID 1 didn't close the write-end copy it
+   never needed, that fd alone would keep the pipe's write side "open"
+   forever from the kernel's point of view, even after outer's own copy
+   closes, and the EOF this mechanism depends on (step 4, and the later
+   parent-death check in the implementation notes) would never arrive.
+3. Outer, meanwhile, writes `deny` to `/proc/<pid1>/setgroups`, then
+   `/proc/<pid1>/uid_map`/`gid_map` — mapping the invoking user's uid/gid
+   to *themselves*, not to `0`. Mapping to root is the more common
+   shortcut elsewhere and would carry no more real privilege, but it
+   means files the agent creates look root-owned from inside the
+   sandbox, and some code paths behave differently for uid 0 regardless
+   of actual capabilities; self-mapping avoids that surprise for no real
+   cost. Outer then **writes a single byte** to the pipe to release
+   PID 1 — and keeps its own write end open afterward, for the rest of
+   its life. Closing it here instead (an earlier draft said "closes or
+   writes to," as if interchangeable) would make PID 1 see EOF for a
+   benign reason right now, defeating the later use of that same EOF as
+   a genuine "outer has died" signal — it only means that if the write
+   end stays open the entire time in between.
+4. PID 1, now released, calls `prctl(PR_SET_NO_NEW_PRIVS, 1)`, then
+   `PR_SET_PDEATHSIG(SIGKILL)` relative to outer (§7.3) — so the sandbox
+   can never outlive the outer process, even if outer is killed
+   uncleanly with no chance to relay anything.
+5. PID 1 builds the mount namespace, still without exec'ing, **in a
+   specific order: shallowest path first, `hide` entries last.** A
+   previous draft dropped this ordering rule on the theory that
+   `mount_setattr(2)`'s `AT_RECURSIVE`/`MOUNT_ATTR_RDONLY` (added in
+   Linux 5.12, used here instead of the legacy `mount(2)`'s
+   `MS_REMOUNT|MS_REC`, which doesn't actually apply recursively despite
+   accepting the flag) made ordering moot. That reasoning had it
+   backwards: `mount_setattr`'s recursion is specifically designed to
+   *work correctly*, which means it genuinely sweeps every submount that
+   already exists underneath the target path *at the moment it's
+   called*. Mount `~/.cargo/registry` (rw, §6) before running the
+   recursive read-only on `~/.cargo`, and that correctly-working
+   recursion sweeps the already-existing registry submount right along
+   with it — the ordering requirement comes from the mechanism working
+   as designed, not from it being broken. Shallowest-first for
+   `read`/`write`/`devices` avoids this (an enclosing path's recursive
+   read-only step runs before anything more specific is mounted on top
+   of it, so there's nothing nested yet for that sweep to catch); `hide`
+   entries run last of all, unconditionally, so hiding a path is always
+   the final word on it regardless of what depth it's at — nothing
+   mounted earlier can leave a hole a later, more specific mount could
+   have otherwise re-exposed. Concretely: make `/` recursively private
+   (`MS_PRIVATE`, so none of this leaks back into the host's mount
+   table); bind-mount cwd rw; bind-mount every `filesystem.read` entry
+   read-only, shallowest first, **except `/proc`** — that entry doesn't
+   mean "bind-mount the host's real `/proc`" at all, it exists purely to
+   grant Landlock permission (step 7) for whatever ends up mounted at
+   that path once everything's done; the actual content comes only from
+   mounting a fresh `/proc` (the inherited one still describes the
+   host's processes, not this namespace's, and bind-mounting it would
+   defeat the whole point of §6's "safe to read broadly" comment).
+   Bind-mount `filesystem.devices` entries rw (§6); mount a **private,
+   empty tmpfs** at `/tmp` and at every `hide` entry (§5.7 — not a
+   bind-mount of the host's real path for either case), these last. Each profile
+   path is canonicalized (symlinks resolved) before use, same as §5.6's
+   check on the profile path itself; an entry that doesn't exist on this
+   particular host (`~/.gitconfig` with no global git config set up,
+   `~/.rustup` without `rustup` installed) is **skipped with a warning,
+   not a startup failure**.
+6. Bring up `lo` in the new network namespace — it starts down.
+7. `landlock_restrict_self()`, **after** the mounts above are finalized:
+   the ruleset has to describe the filesystem view that will actually
+   exist, not the one from before these mounts.
+8. Install the seccomp filter **last**. `mount` and the other setup
+   syscalls above all have to still work for *this* process to call
+   them — and `mount` in particular is exactly what §5.2 denies for the
+   agent. Installing the filter only once PID 1 is done needing those
+   syscalls itself is what keeps that consistent rather than
+   self-contradictory.
+9. PID 1 `fork()`s the agent's process. In that forked child, before
+   `exec`: clear the signal mask and reset every signal disposition to
+   default — `exec()` already resets *handlers* to default on its own,
+   but the *blocked-signal mask* is a separate piece of state that
+   persists across exec, so this has to be done explicitly or the agent
+   could inherit a blocked `SIGINT` from some transient blocking earlier
+   in setup, silently queuing instead of delivering `Ctrl-C`. The
+   environment for this exec is built from an allow-list, not inherited
+   wholesale (§5.7 and the implementation notes below). Then `execve`s
+   the agent. PID 1 never execs into the agent itself — it has to keep
+   reaping zombies for as long as the agent, and anything the agent
+   itself forks, keeps running, and it's the one that computes the
+   agent's final exit status (§7.3).
+
+**Implementation notes:**
+
+- `PR_SET_PDEATHSIG` fires relative to the calling task's parent *at the
+  time of the call* — it's PID 1 that sets it (step 4), not outer.
+  Detecting "has my parent already died" afterward (for a defensive
+  check, not just relying on the signal arriving) can't use `getppid()`:
+  that returns `0` when the real parent lives *outside* the caller's own
+  PID namespace, which is exactly PID 1's situation here (outer is
+  outside the new namespace by construction). The pipe from step 2/3
+  doubles as this check — its write end closing (outer dying) shows up
+  as EOF on PID 1's read end, which works across the namespace boundary
+  because file descriptors aren't namespace-scoped the way pids are.
+- Default environment allow-list passed to the agent (§5.7): `PATH`,
+  `HOME`, `USER`, `SHELL`, `TERM`, `COLORTERM`, `LANG`, `LC_*`, `TZ` —
+  extendable per-profile (an `env.pass` field). Agent credentials
+  (`ANTHROPIC_API_KEY` and similar) are **not** passed by default,
+  consistent with §5.7's reasoning. **Open question, not resolved
+  here**: if Claude Code's *only* way to authenticate is that env var,
+  with no config-file fallback under something like `~/.claude` (which
+  is already writable), then "zero-config, `playard -- claude` just
+  works" breaks on the very first run — the user would have to add the
+  key to `env.pass` every time. Needs checking against how Claude Code
+  actually authenticates before this default ships as-is.
+
+Worth reading before implementing this: OpenAI Codex CLI's
+`codex-rs/linux-sandbox` crate (Rust, Landlock + seccomp) —
+<https://github.com/openai/codex> — and bubblewrap, which uses this
+same three-process shape by default (two, with its `--as-pid-1`, at the
+cost of the orphan-reaping problem above).
+
+### 7.2 M2+ full session lifecycle
+
+The sequence below is the M2+ picture (cgroup, eBPF, veth, DNS resolver,
+the CLI/helper split) — §7.1's three-process M1 tree is what's actually
+built first; this is where it grows once a real privileged helper
+exists to do more than §7.1's process can do unprivileged.
+
+1. `playard` resolves the profile, `exec`s into `playard-helper` with
+   argv/cwd/profile/stdio fds.
+2. Helper creates the cgroup, sets resource limits, attaches the
+   (already-pinned, or freshly loaded-and-pinned) network eBPF program,
+   populates its map from the resolved network rules. Stays in the host
+   netns throughout — never calls `unshare(NEWNET)` itself (§5.5).
+3. Helper creates a veth pair and starts its stub DNS resolver (§5.3) on
+   the host-side end, builds the mount namespace to apply per profile.
+4. Helper `fork()`s; the child calls `unshare()` for all the namespace
+   flags (§5.5) — this is the point where it, and only it, moves into the
+   fresh netns, plugged into the other end of the veth pair, with
+   `resolv.conf` pointed at the helper's resolver. Child then joins the
+   cgroup, calls `landlock_restrict_self()`, installs the seccomp filter,
+   `exec()`s the real command — from here it *is* the foreground process,
+   same stdio, same job control the user would've gotten unsandboxed.
+5. Helper (parent, still in the host netns) waits on the child (Ctrl-C
+   handled by shared process-group delivery, not manual forwarding —
+   §7.3), watches the profile file for changes and pushes
+   live updates into the network map / cgroup files / resolver allow-list
+   when it changes, drains the audit ringbuf into the durable event store
+   (§9).
+6. On child exit: helper writes final audit events, removes its session
+   state file (§8), exits. Nothing privileged is left running.
+
+### 7.3 Exit and signal semantics
+
+Applies to both §7.1 and §7.2 — the outer process is always the one
+responsible for making the sandbox invisible on the way out, same as
+it's invisible going in (§1):
+
+- PID 1 is the one that actually `wait()`s on the agent and computes its
+  status: the agent's exit code propagates as-is (`exit 3` → `3`), death
+  by signal `N` becomes `128 + N` — the same convention a shell uses for
+  `$?` after a signal-killed foreground job, not a bare "sandbox failed"
+  error. Outer **passes that status through unchanged** rather than
+  re-deriving it; a caller scripting against `playard`'s own exit code
+  sees exactly what it would have seen running the agent directly.
+- **`Ctrl-C` is handled by the kernel's normal process-group delivery,
+  not by manual forwarding — picking one model, not both.** Nobody in
+  this chain calls `setpgid`, so `playard`, PID 1, and the agent all stay
+  in the terminal's one foreground process group by default inheritance.
+  A `Ctrl-C` is delivered by the terminal driver to *every member of
+  that group simultaneously* — the agent gets its own copy directly, it
+  doesn't need `playard` to notice and relay it.
+- **But outer must NOT just take the default disposition for
+  `SIGINT`/`SIGQUIT` either — a real bug in a previous draft.** Claude
+  Code treats `Ctrl-C` as "interrupt the current action, keep running,"
+  not "exit." If outer keeps the default (terminate) disposition, *it*
+  dies on the first `Ctrl-C` even though the agent survives it and keeps
+  going — the shell, which is only watching its direct child (outer),
+  reclaims the terminal the moment outer exits, and now the shell and
+  the still-running agent are both reading the same TTY. The fix is for
+  outer to install an actual **no-op signal handler** for
+  `SIGINT`/`SIGQUIT` — explicitly **not `SIG_IGN`**. The two are not
+  interchangeable here: `SIG_IGN` is one of the two dispositions that
+  survive `execve` (the kernel resets a custom handler to default across
+  exec, since a code address from the old program is meaningless in the
+  new one, but it preserves `SIG_IGN` specifically). If outer used
+  `SIG_IGN`, that disposition would ride all the way through PID 1's
+  own eventual exec of the agent — the agent would never see `SIGINT` at
+  all, not "miss" it, the kernel would just discard it before the
+  agent's own signal-handling code ever runs. A real (empty) handler
+  function resets to default on exec, so the agent starts with a clean
+  slate exactly as if nothing upstream had touched the disposition.
+- **PID 1 needs no `SIGINT`/`SIGQUIT` handler of its own, and that's not
+  an oversight — it's a different mechanism entirely.** Per
+  `pid_namespaces(7)`, the PID 1 of *any* namespace is immune by default
+  to signals with default disposition unless it installs its own
+  handler — the kernel's own protection against a namespace accidentally
+  dying from an unhandled signal. PID 1 gets this for free; outer, being
+  a normal process in the *host's* PID namespace, doesn't get it for
+  free and needs the explicit handler above to achieve the same effect.
+- **Non-TTY signals (`SIGTERM`, `SIGHUP`) take a different path, because
+  the kernel doesn't deliver them group-wide the way terminal-generated
+  signals are.** `kill <pid>` (from a process manager, or a user who
+  found `playard`'s pid) targets one specific pid, not the process
+  group — and it's outer's pid that's externally visible/expected (same
+  pid the shell's job control already tracks), not the agent's, which
+  additionally lives inside its own PID namespace and has no externally
+  meaningful pid at all from outside it. So outer installs a handler
+  that, on receiving `SIGTERM`/`SIGHUP`, forwards that same signal to
+  PID 1, which forwards it again to the agent — one relay hop per link
+  in the chain, rather than outer needing direct knowledge of the
+  agent's pid.
+- **`PR_SET_PDEATHSIG(SIGKILL)`, set by PID 1 relative to outer** (§7.1
+  step 4) — so the sandbox can never outlive the outer process, even if
+  outer is killed uncleanly (`kill -9`, a crash) with no chance to relay
+  anything. This composes with what's already true rather than needing
+  a second mechanism for the agent specifically: PID 1 dying already
+  tears down the whole PID namespace (the original reason a dedicated
+  PID 1 exists at all — §7.1), so PID 1 being `SIGKILL`'d by its own
+  `PDEATHSIG` takes the agent with it for free.
+
+## 8. `playard ps` — no central registry needed
+
+Each helper writes `/run/playard/sessions/<id>.json` (pid, cgroup path,
+profile, start time) on start, removes it on exit. `playard ps` lists
+that directory and checks liveness. Standard pattern for "list my running
+things" without a coordinator process (same idea `tmux`/`direnv` use).
+
+## 9. Audit events
+
+Structured events (Landlock denial, seccomp denial, network allow/deny,
+resource-limit hit) are written by the helper to a durable, shared,
+append-only store — not a throwaway per-session-only log — keyed by a
+stable **agent identity** (`(command, profile)` for now), not just the
+ephemeral session id. This is what makes `playard logs <session>` *and*
+future cross-session/historical analysis (§4.2) both possible without a
+redesign: the identity and durability choices are made now; the consumer
+(a `playard audit report` command, or later an optional collector) is
+free to be added or changed independently.
+
+## 10. Crate layout
+
+End state (from M2 onward, once eBPF and file capabilities actually
+enter the picture):
+
+```
+playard/
+  Cargo.toml                  # workspace
+  design.md
+  crates/
+    playard-cli/               # `playard` binary — unprivileged, arg/profile parsing, execs helper
+    playard-helper/             # `playard-helper` binary — carries file capabilities; all the work in §7
+    playard-common/               # shared types: profile schema, audit event schema
+    playard-ebpf/                 # aya-ebpf kernel-side network-filter program
+```
+
+Not meant to be scaffolded all at once. Before M2, there's no privilege
+split to justify a separate helper binary, so M0/M1 only need
+`playard-cli` (does everything, including the §5.1/§5.2 sandboxing in
+M1 — unprivileged, so nothing stops the CLI from doing it directly) and
+`playard-common` (the YAML profile types from §6, needed from M0 on since
+that's the milestone that proves profile parsing). `playard-helper`
+appears when M2 introduces real file capabilities and the CLI starts
+`exec`ing into something privileged instead of doing the work itself;
+`playard-ebpf` appears alongside it, once there's an eBPF program to
+write. Growing into the full layout, not starting from it.
+
+M1's PID 1 (§7.1) is **not** a second binary, and not even a re-exec of
+the same one — `clone()` gives outer a child that's already running the
+exact same compiled code, just on the other side of the same syscall
+return (the way `fork()` always has two returns). No arg0/subcommand
+trick, no re-entry, no second binary to maintain: the PID 1 logic is
+just another function in `playard-cli`, reached by branching on which
+side of `clone()`'s return a given execution is on.
+
+Key dependencies (tentative): `aya`/`aya-ebpf`/`aya-log` (eBPF),
+`landlock` (Landlock ruleset builder), `seccompiler` or `libseccomp`
+bindings (seccomp), `nix` (namespaces, mount syscalls, cgroup fd/file
+handling), `serde`/`serde_yaml` (profile parsing), `clap` (CLI),
+`tracing` (logging), `notify` or raw `inotify` (profile file watching).
+
+## 11. Rough milestones
+
+1. **M0** — workspace scaffold, YAML profile parsing, no enforcement:
+   `playard -- <cmd>` just execs the command. Proves the CLI UX and
+   profile model.
+2. **M1** — namespaces + Landlock + seccomp, no eBPF, no cgroups, no file
+   capabilities. All three mechanisms are unprivileged by design (§5.1,
+   §5.5) — **no `sudo` anywhere in M1**, just a normal binary run as
+   yourself. Network is not yet filtered by policy; the sandboxed
+   process's fresh `NEWNET` namespace simply has no veth/resolver wired
+   up yet, so it ends up with isolated loopback only and zero *IP*
+   network connectivity — a fail-closed side effect of what's not built
+   yet, not a feature. That's IP connectivity specifically, though, not
+   "nothing is reachable": pathname UNIX sockets (`docker.sock`,
+   `ssh-agent`) are a wholly separate vector that the network namespace
+   does nothing about at all — closing those is the filesystem `hide`
+   list's job (§5.7), not the netns's. Useful and shippable on its own
+   regardless.
+3. **M2** — `playard-helper` with real file capabilities, cgroup creation,
+   eBPF network filtering, bpffs pinning.
+4. **M3** — hot-reload: profile file watching, live network/resource map
+   updates, `playard restart` for fs/syscall changes.
+5. **M4** — audit event store + `playard ps`/`logs`.
+6. **M5 (optional, only if it turns out to be interesting)** — the
+   unprivileged cross-session collector from §4.2.
+
+## 12. M1 acceptance tests
+
+M1 is done when all of these pass, with the default profile from §6:
+
+**Positive — the sandbox has to still be usable, not just restrictive:**
+- `bash`, `git status`, `git commit`, and `cargo build` all work inside
+  the sandbox. The `cargo build` case uses a test project with vendored
+  or pre-fetched dependencies (`cargo vendor`, or a pre-populated
+  `~/.cargo/registry`) — M1 has no network at all (§11), so fetching a
+  new dependency live is expected to fail regardless of filesystem
+  permissions, and the test has to not accidentally be testing that.
+- Exit codes propagate correctly: `exit 3` → `3`; `kill -TERM` sent
+  directly to `playard`'s own pid → relayed down the chain, agent sees
+  `SIGTERM`, exits `143` (per §7.3's `128 + N` and the relay mechanism).
+- `Ctrl-C` while the agent is actively handling `SIGINT` itself (as
+  Claude Code does — "interrupt the current action," not exit): the
+  agent keeps running, and `playard` stays in the foreground the whole
+  time — the terminal is never handed back to the shell mid-session.
+  This is the specific regression §7.3's no-op-handler-not-`SIG_IGN`
+  fix prevents.
+
+**Escape attempts — every one of these has to fail:**
+- Reading `~/.ssh/id_*` or `~/.aws/credentials`.
+- Writing or truncating a file outside cwd, including under a `read`
+  path (the truncate case specifically exercises §5.1's ABI-v2 gap —
+  it must be caught by the read-only bind mount, since Landlock itself
+  won't catch it at our kernel floor).
+- Modifying the profile file, or anything under `~/.config/playard`,
+  from a cwd that's supposed to be refused at startup under §5.6's
+  generalized ancestor check — including the `cwd == $HOME` and
+  `cwd == /` cases specifically, to confirm the single general rule
+  actually subsumes both rather than needing separate handling.
+- Connecting to `/var/run/docker.sock` or `$SSH_AUTH_SOCK` (§5.7) — both
+  must be unreachable (hidden, not merely access-denied).
+- A process started with the full, un-filtered host environment
+  checked beforehand must **not** see `SSH_AUTH_SOCK`, `DBUS_*`,
+  `AWS_*`, or `GITHUB_TOKEN` once inside the sandbox (§5.7's allow-list).
+- `ioctl(fd, TIOCSTI, ...)` on the terminal.
+- `unshare(CLONE_NEWUSER)`, `clone(CLONE_NEWNS)`, and `clone3` with
+  namespace flags (§5.2's `ENOSYS`-for-`clone3` fix specifically).
+- `ptrace(PTRACE_ATTACH)` on any process.
+- `io_uring_setup`.
+- Any outbound TCP/UDP connection — the netns has loopback only in M1
+  (§11), nothing else should be reachable.
+- Spawning many children after the first child exits — this is the
+  specific regression §7.1's PID-1 fix prevents (without it, the PID
+  namespace dies with its first process and further forks fail with
+  `ENOMEM`).
+
+## 13. Postponed (explicitly — not forgotten, not blocking)
+
+- **Default profile tuning for Claude Code** — ship a reasonable starting
+  `filesystem`/`syscalls` list, refine empirically from actual denials
+  hit while using it, not pre-validated against a clean-room audit.
+  Specific likely gaps to check during that empirical pass, named now
+  so they're not forgotten: `/etc/alternatives`, `/etc/hosts`,
+  `/dev/shm`, and cargo's lock files under `$CARGO_HOME` — resolve via
+  the §12 acceptance tests actually failing, not by guessing more paths
+  in advance.
+- **Force-closing already-open sockets on network revoke** — v1 only
+  blocks new connects; needs `bpf_sock_destroy()`/`SOCK_DESTROY` netlink
+  to go further, not implemented now.
+- **`TIOCSTI` filter must mask to the low 32 bits before comparing, not
+  do a bare 64-bit equality check** — a documented class of seccomp
+  bypass (cf. CVE-2019-10063): `ioctl`'s request constants are 32-bit
+  values, but a filter sees the full 64-bit syscall argument register.
+  The kernel's own `ioctl` dispatch only looks at the low 32 bits
+  (`unsigned int cmd`), so an attacker can set arbitrary garbage in the
+  upper 32 bits of the register and still trigger a real `TIOCSTI` as
+  far as the kernel is concerned — while a filter doing a naive 64-bit
+  equality match against the plain constant (whose upper bits are
+  implicitly zero) sees a mismatch and lets it through. Mask before
+  comparing, not just for `TIOCSTI` but for any `ioctl` request-code
+  check.
+- **More pathname sockets under `$HOME` than §5.7 named** —
+  `~/.gnupg/S.gpg-agent` (gpg-agent), `~/.1password/agent.sock` (1Password),
+  and likely others in the same class; add to `hide` as found, same
+  mechanism, no new design needed.
+- **§5.6 only checks ancestors, not descendants, of
+  `~/.config/playard`** — a `write` path that's *inside*
+  `~/.config/playard` (e.g. a profile pointing `write` at
+  `~/.config/playard/rules`) isn't caught by the current ancestor-based
+  rule at all, and is just as dangerous as the cases that rule already
+  covers. Needs the reverse check added alongside it.
+- **`hide` can't be applied to a regular file, only a directory** —
+  the mechanism is an empty tmpfs over-mount (§5.1), and tmpfs can only
+  mount onto a directory. M1's own default profile never hits this
+  (every current `hide` entry is a directory), but a future profile
+  trying to hide a single file would simply fail the mount. Needs a
+  different mechanism for that case (e.g. bind-mounting an empty file
+  over it) before `hide` can be called general-purpose.
+- **TTY/job-control polish, beyond the M1 `TIOCSTI` denial (§5.2)** —
+  `setsid()` + `TIOCSCTTY` to take the controlling terminal properly,
+  `SIGWINCH` forwarding, and eventually a dedicated pty allocated and
+  proxied by the parent process, which would close the terminal-sharing
+  risk more thoroughly than denying specific `ioctl` request codes does.
+  Implement the straightforward version first, fix edge cases if they
+  show up rather than spiking it in the abstract.
+- **First-run `setcap` UX** — manual documented step, no installer/polkit
+  flow.
+- **Write-then-execute-outside persistence** (§3's named gap) — a path
+  the agent can write *during* a sandboxed session, later executed with
+  full, unsandboxed privilege by something that trusts it: `.git/hooks`,
+  `core.hooksPath`/`core.fsmonitor` in `.git/config`, a hook mechanism
+  in `~/.claude/settings.json` if one exists, a project's `.envrc`
+  (auto-run by `direnv` just from `cd`-ing into the directory, no agent
+  invocation needed at all). Out of M1's threat model on purpose — M1
+  confines the *session*, not what the session leaves behind for later.
+  A real fix fits the existing framework without new mechanisms: a
+  read-only bind mount over the specific sensitive subpaths of an
+  otherwise-writable directory (`.git/hooks`, `.git/config` read-only
+  even though the rest of the repo is rw), plus a sandbox-specific
+  `CARGO_HOME`/config dir instead of sharing the user's real `~/.cargo`
+  wholesale, so a compromised cache can't poison anything the sandbox
+  doesn't own. Not built now.
+- **Deny-list root (host root with holes punched) → allow-list root.**
+  M1's mount namespace is still "the host's real root, with specific
+  paths bound over or hidden" (§5.1, §5.7) — correct for the paths we've
+  actually thought of, but structurally it's one missed `hide` entry
+  away from exposing something, the same shape of bug §5.7 just fixed
+  for sockets specifically. The longer-term, more robust fix is
+  `pivot_root` into a minimal root built *only* from the profile's
+  allow-listed paths — nothing is reachable unless it was explicitly
+  added, rather than everything being reachable unless explicitly
+  removed. More machinery than M1 needs; real future work.
+- **Optional collector (§4.2)** — not built unless cross-session live
+  correlation turns out to be worth it.
