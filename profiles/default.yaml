@@ -38,7 +38,7 @@ static:
       - "/run"
       - "/var/run"      # $XDG_RUNTIME_DIR lives under /run - not listed separately (design.md §6)
   syscalls:
-    profile: coding-agent
+    preset: coding-agent
     on_violation: errno
   # Extends the built-in default env allow-list (design.md §7.1). Empty
   # here means "just the defaults, no extra credentials passed through."

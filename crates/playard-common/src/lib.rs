@@ -86,12 +86,17 @@ pub struct FilesystemRules {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyscallRules {
-    /// Name of a built-in seccomp profile (e.g. "coding-agent"). The actual
-    /// syscall allow/deny list lives in code, not in this YAML file - see
-    /// design.md §5.2.
-    pub profile: String,
+    pub preset: SyscallPreset,
     #[serde(default)]
     pub on_violation: OnViolation,
+}
+
+/// A built-in syscall allow/deny list, compiled into playard rather than
+/// read from the profile (design.md §5.2).
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyscallPreset {
+    CodingAgent,
 }
 
 /// What happens when the sandboxed process hits a denied syscall.
@@ -189,7 +194,7 @@ static:
     read: [ "/usr", "/etc/ssl", "~/.cargo" ]
     hide: [ "~/.ssh", "~/.aws" ]
   syscalls:
-    profile: coding-agent
+    preset: coding-agent
     on_violation: errno
 
 dynamic:
@@ -208,6 +213,7 @@ dynamic:
         let profile = Profile::parse(yaml).expect("should parse");
 
         assert_eq!(profile.static_rules.filesystem.write, vec!["."]);
+        assert_eq!(profile.static_rules.syscalls.preset, SyscallPreset::CodingAgent);
         assert_eq!(profile.static_rules.syscalls.on_violation, OnViolation::Errno);
         assert_eq!(profile.dynamic.network.default, NetworkDefault::Deny);
         assert_eq!(profile.dynamic.network.allow.len(), 2);
@@ -223,7 +229,7 @@ static:
   filesystem:
     write: [ "." ]
   syscalls:
-    profile: coding-agent
+    preset: coding-agent
   network:
     default: deny
 dynamic:
@@ -232,5 +238,26 @@ dynamic:
   resources: {}
 "#;
         assert!(Profile::parse(yaml).is_err());
+    }
+
+    #[test]
+    fn rejects_an_unknown_syscall_preset() {
+        let yaml_with = |preset: &str| {
+            format!(
+                r#"
+static:
+  filesystem: {{}}
+  syscalls:
+    preset: {preset}
+dynamic:
+  network:
+    default: deny
+  resources: {{}}
+"#
+            )
+        };
+
+        assert!(Profile::parse(&yaml_with("coding-agent")).is_ok());
+        assert!(Profile::parse(&yaml_with("codng-agent")).is_err());
     }
 }

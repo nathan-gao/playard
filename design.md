@@ -486,6 +486,16 @@ does exactly what it says, and prints a startup warning that the sandbox
 is not actually enforcing syscalls, so choosing it is a visible,
 deliberate act rather than a silent default.
 
+**`syscalls.preset` names a built-in list, not a file.** The actual
+syscall allow/deny rules (§5.2) are compiled into playard; the profile
+only picks one by name. A correct list is long, differs by CPU
+architecture, and needs argument-level rules (`clone` flags, `ioctl`
+request codes) that don't fit well in YAML, so it's maintained and
+tested in code. `coding-agent` is the only preset for now, and it's an
+enum in `playard-common`, so a misspelled name is a parse error. (An
+earlier draft called this field `profile`, which collided with the
+profile file itself.)
+
 ```yaml
 # ~/.config/playard/rules/default.yaml
 
@@ -540,7 +550,7 @@ static:                     # Landlock + seccomp — read once at session start.
       - "/var/run"
 
   syscalls:
-    profile: coding-agent
+    preset: coding-agent
     on_violation: errno          # errno (default) | kill | log_and_allow
 
   # Environment allow-list for the agent's exec (§5.7, §7.1). Static,
@@ -1106,5 +1116,14 @@ M1 is done when all of these pass, with the default profile from §6:
   allow-listed paths — nothing is reachable unless it was explicitly
   added, rather than everything being reachable unless explicitly
   removed. More machinery than M1 needs; real future work.
+- **User-defined syscall rules** — only built-in presets for now. The
+  planned shape is to adjust a preset by syscall name rather than write
+  a list from scratch: `syscalls.extra_deny` (always accepted, since it
+  only tightens) and `syscalls.extra_allow` (rejected at startup for a
+  protected core set — namespace syscalls, `mount`, `ptrace`, `bpf`,
+  `io_uring_*`, and the fixed `clone3`/`TIOCSTI` rules — the same "no
+  override undoes it" principle as `hide`). Argument-level rules stay
+  inside presets. Purely additive to the schema, so existing profiles
+  keep parsing.
 - **Optional collector (§4.2)** — not built unless cross-session live
   correlation turns out to be worth it.
