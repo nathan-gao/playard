@@ -18,6 +18,12 @@ fn propagates_the_exit_code() {
 }
 
 #[test]
+fn reports_death_by_signal_as_128_plus_the_signal_number() {
+    let output = playard(&["--", "sh", "-c", "kill -TERM $$"]);
+    assert_eq!(output.status.code(), Some(128 + libc::SIGTERM));
+}
+
+#[test]
 fn passes_flags_after_double_dash_to_the_command() {
     let output = playard(&["--", "echo", "-n", "hi"]);
     assert!(output.status.success());
@@ -33,7 +39,7 @@ fn rejects_a_missing_command() {
 #[test]
 fn reports_an_unknown_command() {
     let output = playard(&["--", "no-such-command-xyz"]);
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(127));
     assert!(stderr(&output).contains("no-such-command-xyz"));
 }
 

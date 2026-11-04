@@ -15,7 +15,8 @@ anyhow = "1"
 # Command-line argument parsing. The "derive" feature lets us describe the
 # CLI as a plain struct with attributes, instead of building a parser by hand.
 clap = { version = "4", features = ["derive"] }
-# Thin, safe wrappers around raw Linux/POSIX syscalls - we only use
-# `execvp` for now (process::exec, used below), but this is the crate
-# every later milestone (namespaces, Landlock, seccomp) will also use.
-nix = { version = "0.29", features = ["process"] }
+# Safe wrappers around Linux/POSIX syscalls (execvp, waitpid, ...).
+nix = { version = "0.29", features = ["process", "signal"] }
+# Raw syscall access, for the few calls nix doesn't wrap the way we need
+# (clone with namespace flags and no separate stack).
+libc = "0.2"
