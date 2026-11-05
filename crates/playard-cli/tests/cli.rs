@@ -30,6 +30,26 @@ fn passes_flags_after_double_dash_to_the_command() {
     assert_eq!(output.stdout, b"hi");
 }
 
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn runs_the_command_in_a_new_user_namespace() {
+    let output = playard(&["--", "readlink", "/proc/self/ns/user"]);
+    assert!(output.status.success());
+    let outside = std::fs::read_link("/proc/self/ns/user").unwrap();
+    assert_ne!(stdout(&output), outside.to_string_lossy());
+}
+
+#[test]
+fn keeps_the_same_uid_and_gid_inside() {
+    let uid = playard(&["--", "id", "-u"]);
+    let gid = playard(&["--", "id", "-g"]);
+    assert_eq!(stdout(&uid), nix::unistd::getuid().to_string());
+    assert_eq!(stdout(&gid), nix::unistd::getgid().to_string());
+}
+
 #[test]
 fn rejects_a_missing_command() {
     let output = playard(&[]);

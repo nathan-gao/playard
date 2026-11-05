@@ -5,9 +5,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nix::errno::Errno;
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::Pid;
+use nix::unistd::{Gid, Pid, Uid, getgid, getuid};
 use playard_common::Profile;
 use std::ffi::CString;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Run a command, optionally checked against a Playard rule profile.
@@ -52,18 +54,31 @@ fn run(command: &[String]) -> Result<i32> {
         .map(|s| CString::new(s.as_str()).context("argument contains a NUL byte"))
         .collect::<Result<_>>()?;
 
+    // The child waits on this pipe until the parent has set up its
+    // uid/gid maps (design.md §7.1, steps 1-3). std creates both ends
+    // close-on-exec, so neither leaks into the command.
+    let (mut reader, mut writer) = io::pipe().context("creating the handshake pipe")?;
+    let (uid, gid) = (getuid(), getgid());
+
     let pid = clone_child()?;
     if pid == 0 {
+        drop(writer);
+        wait_for_release(&mut reader);
         exec_or_exit(&args);
     }
-    wait_for(Pid::from_raw(pid))
+    let pid = Pid::from_raw(pid);
+
+    drop(reader);
+    write_id_maps(pid, uid, gid)?;
+    writer.write_all(&[0]).context("releasing the child")?;
+
+    wait_for(pid)
 }
 
-/// Like `fork()`, but through `clone` so later steps can add namespace
-/// flags, which `fork()` can't take. Returns 0 in the child and the
-/// child's pid in the parent.
+/// Clones a child into a new user namespace. Returns 0 in the child and
+/// the child's pid in the parent.
 fn clone_child() -> Result<libc::pid_t> {
-    let flags = libc::SIGCHLD as libc::c_ulong;
+    let flags = (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong;
 
     // SAFETY: with no CLONE_VM and a null stack, the child gets its own
     // copy of the parent's memory and keeps using the same stack address,
@@ -79,6 +94,30 @@ fn clone_child() -> Result<libc::pid_t> {
         return Err(std::io::Error::last_os_error()).context("clone");
     }
     Ok(ret as libc::pid_t)
+}
+
+/// Runs in the child: blocks until the parent writes one byte. EOF instead
+/// means the parent gave up (or died) before finishing, so stop here.
+fn wait_for_release(reader: &mut io::PipeReader) {
+    let mut byte = [0u8];
+    if reader.read_exact(&mut byte).is_err() {
+        // SAFETY: see exec_or_exit.
+        unsafe { libc::_exit(1) }
+    }
+}
+
+/// Runs in the parent: maps the child's uid and gid inside its new user
+/// namespace to the same values outside (not to 0 - design.md §7.1 step 3).
+/// Also refuses the setgroups() syscall inside the namespace, which the kernel
+/// requires before an unprivileged process can write `gid_map`.
+fn write_id_maps(pid: Pid, uid: Uid, gid: Gid) -> Result<()> {
+    let write = |file: &str, contents: String| {
+        let path = format!("/proc/{pid}/{file}");
+        fs::write(&path, contents).with_context(|| format!("writing {path}"))
+    };
+    write("setgroups", "deny".to_string())?;
+    write("uid_map", format!("{uid} {uid} 1"))?;
+    write("gid_map", format!("{gid} {gid} 1"))
 }
 
 /// Runs in the child: replaces it with the command, or exits 127 (the
