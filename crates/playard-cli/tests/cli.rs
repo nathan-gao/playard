@@ -1,4 +1,7 @@
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 fn playard(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_playard"))
@@ -48,6 +51,72 @@ fn keeps_the_same_uid_and_gid_inside() {
     let gid = playard(&["--", "id", "-g"]);
     assert_eq!(stdout(&uid), nix::unistd::getuid().to_string());
     assert_eq!(stdout(&gid), nix::unistd::getgid().to_string());
+}
+
+#[test]
+fn runs_the_command_as_pid_2_under_playards_own_pid_1() {
+    let output = playard(&["--", "sh", "-c", "echo $$"]);
+    assert_eq!(stdout(&output), "2");
+}
+
+#[test]
+fn sets_no_new_privs() {
+    let output = playard(&["--", "grep", "NoNewPrivs", "/proc/self/status"]);
+    assert_eq!(stdout(&output), "NoNewPrivs:\t1");
+}
+
+// Until step 1e mounts a fresh /proc, the sandbox still sees the host's,
+// so a shell inside can print its host pid for the test to look up. The
+// `read` builtin keeps /proc/self pointing at the shell itself.
+const PRINT_HOST_PID: &str = r#"read -r s < /proc/self/stat; echo "${s%% *}""#;
+
+#[test]
+fn reaps_orphaned_processes() {
+    // The inner shell is orphaned as soon as the ( ... & ) subshell exits,
+    // so PID 1 inherits it and has to reap it when it exits.
+    let script = format!(
+        r#"t=$(mktemp)
+           ( sh -c '{PRINT_HOST_PID} > "$0"; exec sleep 0.2' "$t" & )
+           sleep 1
+           pid=$(cat "$t"); rm -f "$t"
+           if [ -e "/proc/$pid" ]; then cut -d' ' -f3 "/proc/$pid/stat"; else echo gone; fi"#
+    );
+    let output = playard(&["--", "sh", "-c", &script]);
+    assert_eq!(stdout(&output), "gone");
+}
+
+#[test]
+fn takes_the_command_down_when_playard_is_killed() {
+    let script = format!("{PRINT_HOST_PID}; exec sleep 30");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_playard"))
+        .args(["--", "sh", "-c", &script])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to run playard");
+
+    let mut pid = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut pid).unwrap();
+    let pid = pid.trim().to_string();
+
+    // SIGKILL, so playard gets no chance to clean up after itself.
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(gone_within(&pid, Duration::from_secs(5)), "pid {pid} still running");
+}
+
+/// True once `pid` no longer exists, or is only a zombie left for some
+/// unrelated process to reap.
+fn gone_within(pid: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => return true,
+            Ok(stat) if stat.split(' ').nth(2) == Some("Z") => return true,
+            Ok(_) => sleep(Duration::from_millis(50)),
+        }
+    }
+    false
 }
 
 #[test]

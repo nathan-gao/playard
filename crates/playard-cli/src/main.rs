@@ -4,8 +4,10 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nix::errno::Errno;
+use nix::sys::prctl;
+use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{Gid, Pid, Uid, getgid, getuid};
+use nix::unistd::{ForkResult, Gid, Pid, Uid, fork, getgid, getuid};
 use playard_common::Profile;
 use std::ffi::CString;
 use std::fs;
@@ -63,8 +65,7 @@ fn run(command: &[String]) -> Result<i32> {
     let pid = clone_child()?;
     if pid == 0 {
         drop(writer);
-        wait_for_release(&mut reader);
-        exec_or_exit(&args);
+        run_pid1(&mut reader, &args);
     }
     let pid = Pid::from_raw(pid);
 
@@ -75,10 +76,10 @@ fn run(command: &[String]) -> Result<i32> {
     wait_for(pid)
 }
 
-/// Clones a child into a new user namespace. Returns 0 in the child and
-/// the child's pid in the parent.
+/// Clones a child into new user and PID namespaces, where it is PID 1.
+/// Returns 0 in the child and the child's pid in the parent.
 fn clone_child() -> Result<libc::pid_t> {
-    let flags = (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong;
+    let flags = (libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::SIGCHLD) as libc::c_ulong;
 
     // SAFETY: with no CLONE_VM and a null stack, the child gets its own
     // copy of the parent's memory and keeps using the same stack address,
@@ -96,13 +97,49 @@ fn clone_child() -> Result<libc::pid_t> {
     Ok(ret as libc::pid_t)
 }
 
-/// Runs in the child: blocks until the parent writes one byte. EOF instead
-/// means the parent gave up (or died) before finishing, so stop here.
-fn wait_for_release(reader: &mut io::PipeReader) {
+/// Runs as PID 1 of the new PID namespace: forks the command, reaps every
+/// child, and exits with the command's status (design.md §7.1, §7.3).
+///
+/// A dedicated PID 1 is needed because PID 1 inherits every orphaned
+/// process in the namespace, and the whole namespace dies when it exits.
+/// The command itself was never written to take on either job.
+fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
+    // Set before waiting on the pipe: if outer dies after this, the kernel
+    // kills us; if it had already died, its end of the pipe is closed and
+    // the read below sees EOF instead.
+    if let Err(e) = prctl::set_pdeathsig(Signal::SIGKILL) {
+        exit_child(1, &format!("setting the parent-death signal: {e}"));
+    }
+    if let Err(e) = prctl::set_no_new_privs() {
+        exit_child(1, &format!("setting no_new_privs: {e}"));
+    }
+
     let mut byte = [0u8];
     if reader.read_exact(&mut byte).is_err() {
-        // SAFETY: see exec_or_exit.
+        // Outer gave up before finishing the uid/gid maps; it reports why.
+        // SAFETY: see exit_child.
         unsafe { libc::_exit(1) }
+    }
+
+    // SAFETY: PID 1 is single-threaded, so the forked child can't inherit
+    // a lock held by another thread.
+    let agent = match unsafe { fork() } {
+        Ok(ForkResult::Child) => exec_or_exit(args),
+        Ok(ForkResult::Parent { child }) => child,
+        Err(e) => exit_child(1, &format!("forking the command: {e}")),
+    };
+
+    loop {
+        match waitpid(None, None) {
+            Ok(status) if status.pid() == Some(agent) => {
+                if let Some(code) = exit_code(status) {
+                    exit_child(code, "");
+                }
+            }
+            // Any other child is an orphan we've just reaped.
+            Ok(_) | Err(Errno::EINTR) => continue,
+            Err(e) => exit_child(1, &format!("waiting for the command: {e}")),
+        }
     }
 }
 
@@ -125,21 +162,40 @@ fn write_id_maps(pid: Pid, uid: Uid, gid: Gid) -> Result<()> {
 fn exec_or_exit(args: &[CString]) -> ! {
     // execvp only ever returns on failure.
     let Err(err) = nix::unistd::execvp(&args[0], args);
-    eprintln!("playard: exec'ing {}: {err}", args[0].to_string_lossy());
+    exit_child(127, &format!("exec'ing {}: {err}", args[0].to_string_lossy()))
+}
 
+/// Ends a forked process, printing `message` first if it isn't empty.
+fn exit_child(code: i32, message: &str) -> ! {
+    if !message.is_empty() {
+        eprintln!("playard: {message}");
+    }
     // SAFETY: _exit just ends the process. It's used instead of
-    // std::process::exit so the child doesn't run exit-time cleanup
-    // (atexit handlers, stdio flushing) that belongs to the parent.
-    unsafe { libc::_exit(127) }
+    // std::process::exit so a forked process doesn't run exit-time cleanup
+    // (atexit handlers, stdio flushing) that belongs to the original one.
+    unsafe { libc::_exit(code) }
 }
 
 fn wait_for(pid: Pid) -> Result<i32> {
     loop {
         match waitpid(pid, None) {
-            Ok(WaitStatus::Exited(_, code)) => return Ok(code),
-            Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as i32),
-            Ok(_) | Err(Errno::EINTR) => continue,
+            Ok(status) => {
+                if let Some(code) = exit_code(status) {
+                    return Ok(code);
+                }
+            }
+            Err(Errno::EINTR) => continue,
             Err(e) => return Err(e).context("waiting for the command"),
         }
+    }
+}
+
+/// The shell-style exit code for a finished process: its own code, or
+/// 128 + N if signal N killed it. None if it hasn't actually finished.
+fn exit_code(status: WaitStatus) -> Option<i32> {
+    match status {
+        WaitStatus::Exited(_, code) => Some(code),
+        WaitStatus::Signaled(_, signal, _) => Some(128 + signal as i32),
+        _ => None,
     }
 }
