@@ -61,6 +61,15 @@ fn has_no_network_interface_besides_loopback() {
 }
 
 #[test]
+fn brings_up_the_loopback_interface() {
+    // Nothing listens on port 1, so a working loopback refuses the
+    // connection. If it were down, the network would be unreachable.
+    let script = "LC_ALL=C; exec 3<>/dev/tcp/127.0.0.1/1";
+    let output = playard(&["--", "bash", "-c", script]);
+    assert!(stderr(&output).contains("Connection refused"));
+}
+
+#[test]
 fn cannot_connect_to_a_server_on_the_host() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();

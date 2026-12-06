@@ -13,7 +13,8 @@ use playard_common::Profile;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::net::UdpSocket;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 
 /// Run a command, optionally checked against a Playard rule profile.
@@ -126,6 +127,10 @@ fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
         exit_child(1, "");
     }
 
+    if let Err(e) = bring_up_loopback() {
+        exit_child(1, &format!("bringing up the loopback interface: {e}"));
+    }
+
     // SAFETY: PID 1 is single-threaded, so the forked child can't inherit
     // a lock held by another thread.
     let agent = match unsafe { fork() } {
@@ -166,6 +171,26 @@ fn wait_for_release(reader: &mut io::PipeReader) -> bool {
         .revents()
         .is_some_and(|events| events.contains(PollFlags::POLLHUP));
     !hung_up
+}
+
+/// Turns on `lo`, which starts out down in a new network namespace. The
+/// kernel then gives it 127.0.0.1 and ::1 by itself.
+fn bring_up_loopback() -> io::Result<()> {
+    // The ioctl has to be made on a socket, but any kind will do.
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+
+    // SAFETY: ifreq is a plain C struct, for which all zeros is valid.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    request.ifr_name[0] = b'l' as libc::c_char;
+    request.ifr_name[1] = b'o' as libc::c_char;
+    request.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
+
+    // SAFETY: SIOCSIFFLAGS reads an ifreq, and `request` is a valid one.
+    let ret = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &request) };
+    if ret == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Runs in the parent: maps the child's uid and gid inside its new user
