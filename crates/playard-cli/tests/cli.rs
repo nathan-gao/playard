@@ -103,44 +103,64 @@ fn sets_no_new_privs() {
     assert_eq!(stdout(&output), "NoNewPrivs:\t1");
 }
 
-// Until step 1e mounts a fresh /proc, the sandbox still sees the host's,
-// so a shell inside can print its host pid for the test to look up. The
-// `read` builtin keeps /proc/self pointing at the shell itself.
-const PRINT_HOST_PID: &str = r#"read -r s < /proc/self/stat; echo "${s%% *}""#;
+#[test]
+fn sees_only_its_own_processes_in_proc() {
+    let output = playard(&["--", "sh", "-c", "echo /proc/[0-9]*"]);
+    assert_eq!(stdout(&output), "/proc/1 /proc/2");
+}
+
+#[test]
+fn makes_every_mount_private() {
+    // A mount that exchanges changes with another one is tagged "shared:N"
+    // (both ways) or "master:N" (incoming only). Private ones have no tag.
+    let output = playard(&["--", "cat", "/proc/self/mountinfo"]);
+    assert!(output.status.success());
+    let mounts = stdout(&output);
+    assert!(!mounts.contains(" shared:") && !mounts.contains(" master:"));
+}
 
 #[test]
 fn reaps_orphaned_processes() {
     // The inner shell is orphaned as soon as the ( ... & ) subshell exits,
     // so PID 1 inherits it and has to reap it when it exits.
-    let script = format!(
-        r#"t=$(mktemp)
-           ( sh -c '{PRINT_HOST_PID} > "$0"; exec sleep 0.2' "$t" & )
-           sleep 1
-           pid=$(cat "$t"); rm -f "$t"
-           if [ -e "/proc/$pid" ]; then cut -d' ' -f3 "/proc/$pid/stat"; else echo gone; fi"#
-    );
-    let output = playard(&["--", "sh", "-c", &script]);
+    let script = r#"t=$(mktemp)
+        ( sh -c 'echo $$ > "$0"; exec sleep 0.2' "$t" & )
+        sleep 1
+        pid=$(cat "$t"); rm -f "$t"
+        if [ -z "$pid" ]; then echo "never started"
+        elif [ -e "/proc/$pid" ]; then cut -d' ' -f3 "/proc/$pid/stat"
+        else echo gone; fi"#;
+    let output = playard(&["--", "sh", "-c", script]);
     assert_eq!(stdout(&output), "gone");
 }
 
 #[test]
 fn takes_the_command_down_when_playard_is_killed() {
-    let script = format!("{PRINT_HOST_PID}; exec sleep 30");
     let mut child = Command::new(env!("CARGO_BIN_EXE_playard"))
-        .args(["--", "sh", "-c", &script])
+        .args(["--", "sh", "-c", "echo started; exec sleep 30"])
         .stdout(Stdio::piped())
         .spawn()
         .expect("failed to run playard");
 
-    let mut pid = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut pid).unwrap();
-    let pid = pid.trim().to_string();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert_eq!(line, "started\n");
+    let pid1 = only_child_of(&child.id().to_string());
+    let command = only_child_of(&pid1);
 
     // SIGKILL, so playard gets no chance to clean up after itself.
     child.kill().unwrap();
     child.wait().unwrap();
 
-    assert!(gone_within(&pid, Duration::from_secs(5)), "pid {pid} still running");
+    assert!(gone_within(&command, Duration::from_secs(5)), "pid {command} still running");
+}
+
+/// The host pid of `pid`'s single child.
+fn only_child_of(pid: &str) -> String {
+    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+    let children: Vec<&str> = children.split_whitespace().collect();
+    assert_eq!(children.len(), 1, "children of {pid}: {children:?}");
+    children[0].to_string()
 }
 
 /// True once `pid` no longer exists, or is only a zombie left for some

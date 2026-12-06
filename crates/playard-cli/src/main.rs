@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nix::errno::Errno;
+use nix::mount::{MsFlags, mount};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::prctl;
 use nix::sys::signal::Signal;
@@ -127,6 +128,9 @@ fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
         exit_child(1, "");
     }
 
+    if let Err(e) = set_up_mounts() {
+        exit_child(1, &format!("setting up mounts: {e:#}"));
+    }
     if let Err(e) = bring_up_loopback() {
         exit_child(1, &format!("bringing up the loopback interface: {e}"));
     }
@@ -171,6 +175,20 @@ fn wait_for_release(reader: &mut io::PipeReader) -> bool {
         .revents()
         .is_some_and(|events| events.contains(PollFlags::POLLHUP));
     !hung_up
+}
+
+/// Sets up the sandbox's view of the filesystem (design.md §7.1 step 5).
+fn set_up_mounts() -> Result<()> {
+    const NONE: Option<&str> = None;
+
+    // Cut the link to the host's mounts, so changes to either side's mounts
+    // don't show up on the other.
+    let private = MsFlags::MS_PRIVATE | MsFlags::MS_REC;
+    mount(NONE, "/", NONE, private, NONE).context("making mounts private")?;
+
+    // The /proc we start with still shows the host's processes.
+    let proc_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+    mount(Some("proc"), "/proc", Some("proc"), proc_flags, NONE).context("mounting /proc")
 }
 
 /// Turns on `lo`, which starts out down in a new network namespace. The
