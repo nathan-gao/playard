@@ -78,10 +78,16 @@ fn run(command: &[String]) -> Result<i32> {
     wait_for(pid)
 }
 
-/// Clones a child into new user and PID namespaces, where it is PID 1.
+/// Clones a child into a new set of namespaces, where it is PID 1.
 /// Returns 0 in the child and the child's pid in the parent.
 fn clone_child() -> Result<libc::pid_t> {
-    let flags = (libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::SIGCHLD) as libc::c_ulong;
+    let flags = (libc::CLONE_NEWUSER
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNS // mounts
+        | libc::CLONE_NEWNET
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUTS // hostname
+        | libc::SIGCHLD) as libc::c_ulong;
 
     // SAFETY: with no CLONE_VM and a null stack, the child gets its own
     // copy of the parent's memory and keeps using the same stack address,

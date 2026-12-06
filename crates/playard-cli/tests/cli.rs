@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -38,11 +39,39 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
-fn runs_the_command_in_a_new_user_namespace() {
-    let output = playard(&["--", "readlink", "/proc/self/ns/user"]);
-    assert!(output.status.success());
-    let outside = std::fs::read_link("/proc/self/ns/user").unwrap();
-    assert_ne!(stdout(&output), outside.to_string_lossy());
+fn runs_the_command_in_new_namespaces() {
+    for name in ["user", "pid", "mnt", "net", "ipc", "uts"] {
+        let path = format!("/proc/self/ns/{name}");
+        let output = playard(&["--", "readlink", &path]);
+        assert!(output.status.success());
+        let outside = std::fs::read_link(&path).unwrap();
+        assert_ne!(stdout(&output), outside.to_string_lossy());
+    }
+}
+
+#[test]
+fn has_no_network_interface_besides_loopback() {
+    // The first two lines of /proc/net/dev are column headers.
+    let output = playard(&["--", "sh", "-c", "tail -n +3 /proc/self/net/dev"]);
+    let interfaces: Vec<String> = stdout(&output)
+        .lines()
+        .map(|line| line.split(':').next().unwrap().trim().to_string())
+        .collect();
+    assert_eq!(interfaces, ["lo"]);
+}
+
+#[test]
+fn cannot_connect_to_a_server_on_the_host() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    // /dev/tcp is a bash feature: redirecting to it opens a connection.
+    let connect = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+
+    let outside = Command::new("bash").args(["-c", &connect]).output().unwrap();
+    assert!(outside.status.success());
+
+    let inside = playard(&["--", "bash", "-c", &connect]);
+    assert!(!inside.status.success());
 }
 
 #[test]
