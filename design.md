@@ -687,7 +687,9 @@ be blocked if the seccomp filter went on too early:
    compiled binary, no exec involved at this step, and each now holds
    its own copy of both pipe ends (inherited from before the `clone()`).
 2. PID 1's first action is to close **its own inherited copy** of the
-   pipe's write end, then block reading the read end. The pipe is
+   pipe's write end. It then calls `PR_SET_PDEATHSIG(SIGKILL)` relative
+   to outer (§7.3) and `prctl(PR_SET_NO_NEW_PRIVS, 1)`, and only then
+   blocks reading the read end. The pipe is
    created before `clone()`, so both outer and PID 1 start out holding
    a copy of both ends — if PID 1 didn't close the write-end copy it
    never needed, that fd alone would keep the pipe's write side "open"
@@ -708,10 +710,14 @@ be blocked if the seccomp filter went on too early:
    benign reason right now, defeating the later use of that same EOF as
    a genuine "outer has died" signal — it only means that if the write
    end stays open the entire time in between.
-4. PID 1, now released, calls `prctl(PR_SET_NO_NEW_PRIVS, 1)`, then
-   `PR_SET_PDEATHSIG(SIGKILL)` relative to outer (§7.3) — so the sandbox
-   can never outlive the outer process, even if outer is killed
-   uncleanly with no chance to relay anything.
+4. PID 1, now released, checks that outer is still alive: it polls the
+   read end and exits if it sees `POLLHUP` (write end closed). The byte
+   alone doesn't prove it, because outer could have sent the byte and
+   then died before PID 1 set its parent-death signal in step 2, in
+   which case that signal never comes. A death after step 2 is caught by
+   the signal itself — so the sandbox can never outlive the outer
+   process, even if outer is killed uncleanly with no chance to relay
+   anything.
 5. PID 1 builds the mount namespace, still without exec'ing, **in a
    specific order: shallowest path first, `hide` entries last.** A
    previous draft dropped this ordering rule on the theory that
@@ -778,15 +784,16 @@ be blocked if the seccomp filter went on too early:
 **Implementation notes:**
 
 - `PR_SET_PDEATHSIG` fires relative to the calling task's parent *at the
-  time of the call* — it's PID 1 that sets it (step 4), not outer.
+  time of the call* — it's PID 1 that sets it (step 2), not outer.
   Detecting "has my parent already died" afterward (for a defensive
   check, not just relying on the signal arriving) can't use `getppid()`:
   that returns `0` when the real parent lives *outside* the caller's own
   PID namespace, which is exactly PID 1's situation here (outer is
   outside the new namespace by construction). The pipe from step 2/3
   doubles as this check — its write end closing (outer dying) shows up
-  as EOF on PID 1's read end, which works across the namespace boundary
-  because file descriptors aren't namespace-scoped the way pids are.
+  as EOF or `POLLHUP` on PID 1's read end (step 4), which works across
+  the namespace boundary because file descriptors aren't
+  namespace-scoped the way pids are.
 - Default environment allow-list passed to the agent (§5.7): `PATH`,
   `HOME`, `USER`, `SHELL`, `TERM`, `COLORTERM`, `LANG`, `LC_*`, `TZ` —
   extendable per-profile (an `env.pass` field). Agent credentials
@@ -897,7 +904,7 @@ it's invisible going in (§1):
   in the chain, rather than outer needing direct knowledge of the
   agent's pid.
 - **`PR_SET_PDEATHSIG(SIGKILL)`, set by PID 1 relative to outer** (§7.1
-  step 4) — so the sandbox can never outlive the outer process, even if
+  step 2) — so the sandbox can never outlive the outer process, even if
   outer is killed uncleanly (`kill -9`, a crash) with no chance to relay
   anything. This composes with what's already true rather than needing
   a second mechanism for the agent specifically: PID 1 dying already
