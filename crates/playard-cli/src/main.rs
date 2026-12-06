@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::prctl;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
@@ -12,6 +13,7 @@ use playard_common::Profile;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 
 /// Run a command, optionally checked against a Playard rule profile.
@@ -105,8 +107,7 @@ fn clone_child() -> Result<libc::pid_t> {
 /// The command itself was never written to take on either job.
 fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
     // Set before waiting on the pipe: if outer dies after this, the kernel
-    // kills us; if it had already died, its end of the pipe is closed and
-    // the read below sees EOF instead.
+    // kills us; if it had already died, wait_for_release notices.
     if let Err(e) = prctl::set_pdeathsig(Signal::SIGKILL) {
         exit_child(1, &format!("setting the parent-death signal: {e}"));
     }
@@ -114,11 +115,9 @@ fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
         exit_child(1, &format!("setting no_new_privs: {e}"));
     }
 
-    let mut byte = [0u8];
-    if reader.read_exact(&mut byte).is_err() {
-        // Outer gave up before finishing the uid/gid maps; it reports why.
-        // SAFETY: see exit_child.
-        unsafe { libc::_exit(1) }
+    if !wait_for_release(reader) {
+        // Outer died, or failed to write the uid/gid maps and reports why.
+        exit_child(1, "");
     }
 
     // SAFETY: PID 1 is single-threaded, so the forked child can't inherit
@@ -141,6 +140,26 @@ fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
             Err(e) => exit_child(1, &format!("waiting for the command: {e}")),
         }
     }
+}
+
+/// Waits for outer's go-ahead byte. Returns false if outer is gone, even if
+/// it sent the byte first: it holds its end of the pipe open until it exits.
+fn wait_for_release(reader: &mut io::PipeReader) -> bool {
+    let mut byte = [0u8];
+    if reader.read_exact(&mut byte).is_err() {
+        return false;
+    }
+
+    // POLLHUP means the write end is closed. poll always reports it, so
+    // there are no events to ask for.
+    let mut fds = [PollFd::new(reader.as_fd(), PollFlags::empty())];
+    if poll(&mut fds, PollTimeout::ZERO).is_err() {
+        return false;
+    }
+    let hung_up = fds[0]
+        .revents()
+        .is_some_and(|events| events.contains(PollFlags::POLLHUP));
+    !hung_up
 }
 
 /// Runs in the parent: maps the child's uid and gid inside its new user
@@ -197,5 +216,32 @@ fn exit_code(status: WaitStatus) -> Option<i32> {
         WaitStatus::Exited(_, code) => Some(code),
         WaitStatus::Signaled(_, signal, _) => Some(128 + signal as i32),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn released_while_outer_is_alive() {
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(&[0]).unwrap();
+        assert!(wait_for_release(&mut reader));
+    }
+
+    #[test]
+    fn not_released_if_outer_dies_without_sending_the_byte() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        drop(writer);
+        assert!(!wait_for_release(&mut reader));
+    }
+
+    #[test]
+    fn not_released_if_outer_dies_after_sending_the_byte() {
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(&[0]).unwrap();
+        drop(writer);
+        assert!(!wait_for_release(&mut reader));
     }
 }
