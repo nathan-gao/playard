@@ -202,8 +202,10 @@ END"#;
 
     /// Checks that a script is stopped by the sandbox, and by nothing else.
     fn assert_blocked(&self, script: &str) {
-        assert!(self.outside(script).status.success(), "fails anyway: {script}");
+        self.assert_allowed("true");
+        // Inside first: the script may delete what it needs to work.
         assert!(!self.inside(script).status.success(), "not blocked: {script}");
+        assert!(self.outside(script).status.success(), "fails anyway: {script}");
     }
 
     fn assert_allowed(&self, script: &str) {
@@ -228,6 +230,42 @@ fn writes_go_to_the_real_files() {
         playground.assert_allowed(&format!("echo new > ../{dir}/new"));
         assert!(playground.dir.join(dir).join("new").exists());
     }
+}
+
+#[test]
+fn cannot_change_read_only_paths() {
+    let playground = Playground::new(test_dir("read-only"));
+    for script in [
+        "echo new > ../read/new",
+        "mkdir ../read/new-dir",
+        "echo more >> ../read/file",
+        "truncate -s 0 ../read/file",
+        "chmod +x ../read/file",
+        "echo more >> ../link/file",
+        "mv ../read/file ../read/moved",
+        "rm ../read/moved",
+    ] {
+        playground.assert_blocked(script);
+    }
+}
+
+#[test]
+fn can_change_writable_paths() {
+    let playground = Playground::new(test_dir("writable"));
+    for dir in ["project", "read/writable", "write"] {
+        playground.assert_allowed(&format!("truncate -s 0 ../{dir}/file"));
+        playground.assert_allowed(&format!("rm ../{dir}/file"));
+    }
+    playground.assert_allowed("echo new > /tmp/new && rm /tmp/new");
+    playground.assert_allowed("echo new > /dev/null");
+}
+
+#[test]
+fn cannot_write_where_it_would_be_lost() {
+    let playground = Playground::new(test_dir("lost-writes"));
+    playground.assert_blocked("echo new > ../new");
+    playground.assert_blocked("echo new > ../read/hidden/new");
+    playground.assert_blocked("echo new > ../write/hidden/new");
 }
 
 #[test]

@@ -5,7 +5,8 @@ use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::unistd::pivot_root;
 use playard_common::FilesystemRules;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs, io};
@@ -182,7 +183,7 @@ pub fn set_up(plan: &MountPlan) -> Result<()> {
     mount(Some("proc"), "/proc", Some("proc"), proc_flags, NONE).context("mounting /proc")?;
 
     fs::create_dir("/tmp").context("creating /tmp")?;
-    mount_empty(Path::new("/tmp"))?;
+    mount_empty(Path::new("/tmp"), MsFlags::empty())?;
 
     // Before the first bind mount, so this can't create anything on the host.
     for (link, target) in &plan.links {
@@ -192,21 +193,27 @@ pub fn set_up(plan: &MountPlan) -> Result<()> {
         create_mount_point(path).with_context(|| format!("creating {}", path.display()))?;
     }
 
-    for path in plan.binds.keys() {
+    for (path, access) in &plan.binds {
         let flags = MsFlags::MS_BIND | MsFlags::MS_REC;
         mount(Some(&on_host(path)), path, NONE, flags, NONE)
             .with_context(|| format!("exposing {}", path.display()))?;
+        if *access == Access::Read {
+            make_read_only(path, libc::AT_RECURSIVE)?;
+        }
     }
     for path in &plan.hidden {
         // Usually it doesn't: it wasn't exposed in the first place.
         let exists = path.try_exists();
         if exists.with_context(|| format!("checking {}", path.display()))? {
-            mount_empty(path)?;
+            mount_empty(path, MsFlags::MS_RDONLY)?;
         }
     }
 
     umount2(HOST, MntFlags::MNT_DETACH).context("detaching the host's root")?;
     fs::remove_dir(HOST).context("removing the host root's mount point")?;
+
+    // Not recursive, so this leaves everything mounted inside it alone.
+    make_read_only(Path::new("/"), 0)?;
 
     env::set_current_dir(&plan.cwd)
         .with_context(|| format!("entering the working directory {}", plan.cwd.display()))
@@ -216,7 +223,7 @@ pub fn set_up(plan: &MountPlan) -> Result<()> {
 fn enter_new_root() -> Result<()> {
     // The new root has to be mounted somewhere first. It leaves /tmp again
     // when it becomes the root.
-    mount_empty(Path::new("/tmp"))?;
+    mount_empty(Path::new("/tmp"), MsFlags::empty())?;
     let host = format!("/tmp{HOST}");
     fs::create_dir(&host)?;
     pivot_root("/tmp", host.as_str())?;
@@ -255,9 +262,39 @@ fn create_parent(path: &Path) -> io::Result<()> {
 }
 
 /// Mounts a tmpfs, an empty directory kept in memory, over `path`.
-fn mount_empty(path: &Path) -> Result<()> {
-    mount(Some("tmpfs"), path, Some("tmpfs"), MsFlags::empty(), NONE)
+fn mount_empty(path: &Path, flags: MsFlags) -> Result<()> {
+    mount(Some("tmpfs"), path, Some("tmpfs"), flags, NONE)
         .with_context(|| format!("mounting an empty {}", path.display()))
+}
+
+/// Makes the mount at `path` read-only. With AT_RECURSIVE in `flags`, that
+/// includes every mount inside it.
+fn make_read_only(path: &Path, flags: libc::c_int) -> Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    let attr = libc::mount_attr {
+        attr_set: libc::MOUNT_ATTR_RDONLY,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+
+    // SAFETY: `c_path` is a valid C string, and `attr` is a valid mount_attr
+    // of the size given. The kernel only reads them.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            flags,
+            &attr,
+            size_of_val(&attr),
+        )
+    };
+    if ret == -1 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("making {} read-only", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
