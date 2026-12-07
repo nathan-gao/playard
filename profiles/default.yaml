@@ -1,6 +1,5 @@
-# Example profile matching the schema in design.md §6.
-# Not wired up to any enforcement yet (M0) - this just proves parsing works:
-#   cargo run -p playard-cli -- --profile profiles/default.yaml -- echo hello
+# The default profile, matching the schema in design.md §6. It's compiled
+# into playard and applies whenever --profile isn't given.
 
 static:
   filesystem:

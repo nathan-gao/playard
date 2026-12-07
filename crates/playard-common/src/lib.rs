@@ -175,6 +175,12 @@ impl Profile {
         Self::parse(&text)
     }
 
+    /// The default profile, compiled into the binary.
+    pub fn built_in() -> Result<Profile> {
+        Self::parse(include_str!("../../../profiles/default.yaml"))
+            .context("loading the built-in profile")
+    }
+
     /// Parse a profile from a YAML string directly (handy for tests).
     pub fn parse(yaml: &str) -> Result<Profile> {
         serde_yaml::from_str(yaml).context("parsing YAML profile")
@@ -218,6 +224,13 @@ dynamic:
         assert_eq!(profile.dynamic.network.default, NetworkDefault::Deny);
         assert_eq!(profile.dynamic.network.allow.len(), 2);
         assert_eq!(profile.dynamic.resources.pids_max, Some(512));
+    }
+
+    #[test]
+    fn the_built_in_profile_hides_ssh_keys() {
+        let profile = Profile::built_in().expect("should parse");
+        let hide = profile.static_rules.filesystem.hide;
+        assert!(hide.contains(&"~/.ssh".to_string()));
     }
 
     #[test]

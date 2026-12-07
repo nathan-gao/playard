@@ -18,14 +18,15 @@ use std::net::UdpSocket;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 
-/// Run a command, optionally checked against a Playard rule profile.
+/// Run a command under a Playard rule profile.
 ///
 /// Example:
 ///     playard --profile profiles/default.yaml -- echo hello
 #[derive(Parser)]
 #[command(name = "playard", about = "A Linux sandbox for AI coding agents")]
 struct Cli {
-    /// Path to a YAML rule profile (see design.md §6).
+    /// Path to a YAML rule profile (see design.md §6). Without one, the
+    /// built-in default applies.
     #[arg(short, long)]
     profile: Option<PathBuf>,
 
@@ -39,13 +40,12 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if let Some(profile_path) = &cli.profile {
-        let profile = Profile::load_file(profile_path)
-            .with_context(|| format!("loading profile {}", profile_path.display()))?;
-        println!("playard: loaded profile from {}", profile_path.display());
-        println!("{profile:#?}");
-        println!("playard: profile is not enforced yet.\n");
-    }
+    // Not enforced yet, but a broken profile is already an error.
+    let _profile = match &cli.profile {
+        Some(path) => Profile::load_file(path)
+            .with_context(|| format!("loading profile {}", path.display()))?,
+        None => Profile::built_in()?,
+    };
 
     let code = run(&cli.command)?;
     std::process::exit(code);
