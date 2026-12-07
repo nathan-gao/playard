@@ -187,22 +187,22 @@ dynamic:
 }
 
 #[test]
-fn refuses_to_start_inside_a_hidden_directory() {
+fn refuses_to_start_in_a_hidden_directory() {
     let home = test_dir("hidden-cwd-home");
-    let cwd = home.join(".ssh/keys");
-    std::fs::create_dir_all(&cwd).unwrap();
-    std::fs::write(cwd.join("id_test"), "secret").unwrap();
+    std::fs::create_dir_all(home.join(".ssh/keys")).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_playard"))
-        .args(["--", "cat", "id_test"])
-        .env("HOME", &home)
-        .current_dir(&cwd)
-        .output()
-        .unwrap();
+    for cwd in [".ssh", ".ssh/keys"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_playard"))
+            .args(["--", "echo", "started"])
+            .env("HOME", &home)
+            .current_dir(home.join(cwd))
+            .output()
+            .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stdout(&output), "");
-    assert!(stderr(&output).contains("working directory"));
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stdout(&output), "");
+        assert!(stderr(&output).contains("is hidden by the profile"));
+    }
 }
 
 /// A new, empty directory for one test. Not in /tmp, which the sandbox

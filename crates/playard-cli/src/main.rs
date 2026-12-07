@@ -5,6 +5,7 @@ mod mounts;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use mounts::MountPlan;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::prctl;
@@ -12,6 +13,7 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Gid, Pid, Uid, fork, getgid, getuid};
 use playard_common::Profile;
+use std::env;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -47,15 +49,17 @@ fn main() -> Result<()> {
         None => Profile::built_in()?,
     };
 
-    let hidden = mounts::hidden_paths(&profile.static_rules.filesystem)?;
+    let cwd = env::current_dir().context("finding the working directory")?;
+    let home = env::home_dir().context("finding the home directory")?;
+    let plan = MountPlan::new(&profile.static_rules.filesystem, &cwd, &home)?;
 
-    let code = run(&cli.command, &hidden)?;
+    let code = run(&cli.command, &plan)?;
     std::process::exit(code);
 }
 
 /// Runs `command` in a child process and returns the exit code playard
 /// should exit with: the child's own code, or 128 + N if signal N killed it.
-fn run(command: &[String], hidden: &[PathBuf]) -> Result<i32> {
+fn run(command: &[String], plan: &MountPlan) -> Result<i32> {
     // Built before cloning, so the child has nothing left to do but exec.
     let args: Vec<CString> = command
         .iter()
@@ -71,7 +75,7 @@ fn run(command: &[String], hidden: &[PathBuf]) -> Result<i32> {
     let pid = clone_child()?;
     if pid == 0 {
         drop(writer);
-        run_pid1(&mut reader, &args, hidden);
+        run_pid1(&mut reader, &args, plan);
     }
     let pid = Pid::from_raw(pid);
 
@@ -115,7 +119,7 @@ fn clone_child() -> Result<libc::pid_t> {
 /// A dedicated PID 1 is needed because PID 1 inherits every orphaned
 /// process in the namespace, and the whole namespace dies when it exits.
 /// The command itself was never written to take on either job.
-fn run_pid1(reader: &mut io::PipeReader, args: &[CString], hidden: &[PathBuf]) -> ! {
+fn run_pid1(reader: &mut io::PipeReader, args: &[CString], plan: &MountPlan) -> ! {
     // Set before waiting on the pipe: if outer dies after this, the kernel
     // kills us; if it had already died, wait_for_release notices.
     if let Err(e) = prctl::set_pdeathsig(Signal::SIGKILL) {
@@ -130,7 +134,7 @@ fn run_pid1(reader: &mut io::PipeReader, args: &[CString], hidden: &[PathBuf]) -
         exit_child(1, "");
     }
 
-    if let Err(e) = mounts::set_up(hidden) {
+    if let Err(e) = mounts::set_up(plan) {
         exit_child(1, &format!("setting up mounts: {e:#}"));
     }
     if let Err(e) = bring_up_loopback() {
