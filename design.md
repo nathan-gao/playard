@@ -23,9 +23,9 @@ Sandboxing is invisible until the agent tries something the policy forbids.
 ## 2. Goals / non-goals
 
 **Goals**
-- Confine filesystem access to an explicit allow-list via Landlock — in
-  principle "deny by default, only what's listed"; the actual shipped
-  default list (§6) grants more than bare cwd, because bare cwd can't
+- Confine filesystem access to an explicit allow-list via a minimal root
+  filesystem, with Landlock as a second layer — in principle "deny by
+  default, only what's listed"; the actual shipped default list (§6) grants more than bare cwd, because bare cwd can't
   run anything (no linker, no libc, no shell).
 - Confine syscalls to what an agent and its subprocess tree actually need,
   via seccomp-bpf.
@@ -105,40 +105,40 @@ as what M1 builds.
 % playard -- claude
    │
    ▼
-┌─────────────────────────────────────────────────────────┐
-│ playard (CLI, unprivileged)                              │
-│  - parses args, loads YAML profile                        │
-│  - execs the privileged helper, passing: argv, cwd,         │
-│    profile, and its own stdin/stdout/stderr/tty fd            │
-└───────────────────────────┬───────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────┐
+│ playard (CLI, unprivileged)                                              │
+│  - parses args, loads YAML profile                                       │
+│  - execs the privileged helper, passing: argv, cwd,                      │
+│    profile, and its own stdin/stdout/stderr/tty fd                       │
+└───────────────────────────┬──────────────────────────────────────────────┘
                             │ exec (not fork — one process, caps via setcap)
                             ▼
-┌─────────────────────────────────────────────────────────┐
-│ playard-helper (per-session, holds file capabilities:      │
-│  CAP_BPF, CAP_NET_ADMIN, CAP_SYS_ADMIN)                       │
-│  - creates cgroup, sets resource limits                        │
-│  - loads eBPF network-filter program if not already pinned       │
-│    in bpffs; attaches it to the cgroup; populates its map          │
-│    from the profile's network rules                                 │
-│  - creates a veth pair for the session's future netns, and runs       │
-│    a stub DNS resolver bound on the host-side veth end — this          │
-│    helper process stays in the HOST netns throughout, so it can         │
+┌──────────────────────────────────────────────────────────────────────────┐
+│ playard-helper (per-session, holds file capabilities:                    │
+│  CAP_BPF, CAP_NET_ADMIN, CAP_SYS_ADMIN)                                  │
+│  - creates cgroup, sets resource limits                                  │
+│  - loads eBPF network-filter program if not already pinned               │
+│    in bpffs; attaches it to the cgroup; populates its map                │
+│    from the profile's network rules                                      │
+│  - creates a veth pair for the session's future netns, and runs          │
+│    a stub DNS resolver bound on the host-side veth end — this            │
+│    helper process stays in the HOST netns throughout, so it can          │
 │    actually reach the real internet to resolve names (§5.3)              │
-│  - builds mount namespace per profile (bind cwd rw, rest ro/hidden)       │
-│  - fork()s the child                                                        │
-│    child: unshare(NEWUSER|NEWPID|NEWNS|NEWNET|NEWIPC|NEWUTS) —                │
-│           only the CHILD moves into the fresh netns (plugged into              │
-│           the veth pair above, resolv.conf -> the veth's host-side               │
-│           address); landlock_restrict_self(), install seccomp filter,              │
-│           join cgroup, exec(claude ...)                                              │
-│  - parent (still the helper, in the host netns): waits on child                        │
-│    (Ctrl-C handled by shared process-group delivery, not manual         │
-│    forwarding - §7.3), watches the profile file (inotify) for             │
-│    network/resource rule changes and pushes live updates into                              │
-│    the BPF map / cgroup files / resolver allow-list                                          │
-│  - on child exit: writes final audit events, removes session state file,            │
-│    exits — all privilege gone, nothing left running                                    │
-└─────────────────────────────────────────────────────────┘
+│  - builds mount namespace per profile (new root, profile paths only)     │
+│  - fork()s the child                                                     │
+│    child: unshare(NEWUSER|NEWPID|NEWNS|NEWNET|NEWIPC|NEWUTS) —           │
+│           only the CHILD moves into the fresh netns (plugged into        │
+│           the veth pair above, resolv.conf -> the veth's host-side       │
+│           address); landlock_restrict_self(), install seccomp filter,    │
+│           join cgroup, exec(claude ...)                                  │
+│  - parent (still the helper, in the host netns): waits on child          │
+│    (Ctrl-C handled by shared process-group delivery, not manual          │
+│    forwarding - §7.3), watches the profile file (inotify) for            │
+│    network/resource rule changes and pushes live updates into            │
+│    the BPF map / cgroup files / resolver allow-list                      │
+│  - on child exit: writes final audit events, removes session state file, │
+│    exits — all privilege gone, nothing left running                      │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
 Why the helper does the fork/exec itself (rather than splitting setup
@@ -184,22 +184,37 @@ above at all — purely additive.
 
 ## 5. Security mechanisms
 
-### 5.1 Filesystem — Landlock
+### 5.1 Filesystem — minimal root and Landlock
 
-Unprivileged (`landlock_create_ruleset` + `landlock_restrict_self`,
-kernel ≥ 5.13). The governing principle is deny-by-default: cwd gets
-rw+create+remove, everything else gets nothing unless a profile entry
-grants it — but "nothing else" is the *policy*, not a claim that the
-shipped default profile (§6) grants literally nothing beyond cwd; it
-grants the minimum additional set that's actually needed to run
-anything at all (linker, libc, shell). Mount namespace does double duty: things that shouldn't even be
-*visible* (e.g. `~/.ssh`, `~/.aws`) are kept out of the mount namespace
-entirely rather than merely access-denied — concretely, for M1, by
-over-mounting each `hide` path with an empty tmpfs, not by rebuilding the
-root via `pivot_root` (more machinery than this milestone needs); things
-that should be present-but-read-only (`/usr`, `/etc`, toolchains) are
-bind-remounted `ro`, with Landlock as the belt-and-suspenders layer on
-top.
+The governing principle is deny-by-default: cwd gets rw+create+remove,
+everything else gets nothing unless a profile entry grants it — but
+"nothing else" is the *policy*, not a claim that the shipped default
+profile (§6) grants literally nothing beyond cwd; it grants the minimum
+additional set that's actually needed to run anything at all (linker,
+libc, shell).
+
+| Question | Answered by |
+|---|---|
+| What exists? | a new root (`pivot_root`) containing only the profile's paths |
+| Read-only or writable? | mount flags **and** Landlock |
+| Exceptions inside an exposed path? | `hide`: an empty, read-only tmpfs mounted over it |
+
+**The root starts empty and paths are added to it**, rather than starting
+from the host's root and covering what shouldn't be seen. A path nobody
+thought of is therefore absent, not exposed. This matters most for UNIX
+sockets (§5.7), which Landlock doesn't cover at our kernel floor.
+
+**Read-only is enforced twice, independently**, so a mistake in one layer
+is still caught by the other. File permission bits can't do this job: the
+agent runs as the invoking user, who owns the files and could change the
+bits back, and the bits belong to the real files, so changing them would
+affect the host too. Running programs isn't restricted: the agent has to
+run the tools in `/usr` and whatever it builds in cwd.
+
+**Landlock enforces only what the profile can express** (`read`, `write`,
+`devices`). It can make finer distinctions, such as allowing edits but
+not deletion; those would need new profile settings. It's unprivileged
+(`landlock_create_ruleset` + `landlock_restrict_self`, kernel ≥ 5.13).
 
 **Landlock's ABI varies by kernel, and our floor (6.1) only gets ABI
 v2.** Coverage is added incrementally: v2 (6.1) covers the base
@@ -422,28 +437,26 @@ didn't originally account for either:
 **Pathname UNIX sockets.** A socket bound to a filesystem path (not
 `connect()`-ing out over IP) is reached by a plain path lookup, the same
 as opening a file — but it isn't a regular file read/write, and nothing
-in §5.1–§5.3 was written with it in mind. Left alone, the sandbox's
-mount namespace (host root, with holes punched — see §13's longer-term
-note) still contains real, live sockets: `/var/run/docker.sock`
-(effectively host root, if reachable — the Docker daemon will do
-whatever it's asked), `$SSH_AUTH_SOCK` (authenticate as the real user
-via `ssh-agent`, even though `~/.ssh` itself is hidden), and whatever's
-under `/run/user/<uid>/` (D-Bus session bus, etc.). This also means
-M1's "network is fail-closed because the netns only has loopback" claim
-(§11) was incomplete — these sockets are a path into real services that
-has nothing to do with the network namespace at all. Fix: mount a
-**private, empty tmpfs** on `/tmp` (not a bind-mount of the host's real
-`/tmp` — the current default profile's `write` entry for `/tmp` is
-provisioned this way, not by exposing the host's), and over-mount `/run`
-and `/var/run` with empty tmpfs the same way `hide` entries already are
-(§5.1) — added to the default profile's `hide` list, not a new
-mechanism. (`$XDG_RUNTIME_DIR` isn't listed separately: by convention it
-lives under `/run/user/<uid>`, already inside `/run`, so a distinct
-entry would be pure redundancy — and worse, it would silently assume
-profile paths support environment-variable expansion, which §6 settles
-explicitly: they don't, only `~` does. `/var/run` is itself usually just
-a symlink to `/run` on modern (systemd-based) systems; kept as its own
-entry anyway for hosts where that's not the case.)
+in §5.1–§5.3 was written with it in mind. The host's filesystem contains
+real, live sockets: `/var/run/docker.sock` (effectively host root, if
+reachable — the Docker daemon will do whatever it's asked),
+`$SSH_AUTH_SOCK` (authenticate as the real user via `ssh-agent`, without
+ever reading `~/.ssh`), and whatever's under `/run/user/<uid>/` (D-Bus
+session bus, etc.). This also means M1's "network is fail-closed because
+the netns only has loopback" claim (§11) was incomplete — these sockets
+are a path into real services that has nothing to do with the network
+namespace at all. Fix: none of those paths exist in the sandbox's root
+(§5.1), and `/tmp` is a **private, empty tmpfs** rather than the host's.
+That also covers sockets nobody listed, such as
+`~/.gnupg/S.gpg-agent`. A socket inside a path the profile *does* expose
+is still reachable, unless a `hide` entry covers it.
+
+The default profile keeps `/run`, `/var/run`, `~/.ssh` and `~/.aws` in
+its `hide` list even though it doesn't expose them, so they stay hidden
+if a path above them is exposed later. (`$XDG_RUNTIME_DIR` isn't listed
+separately: by convention it lives under `/run/user/<uid>`, already
+inside `/run`, and profile paths don't support environment-variable
+expansion anyway, only `~` (§6).)
 
 **Ambient credentials in the inherited environment.** `SSH_AUTH_SOCK`,
 `DBUS_SESSION_BUS_ADDRESS`, `AWS_*`, `GITHUB_TOKEN`, and similar are
@@ -453,7 +466,7 @@ retracts that) — but variables the agent never needed in the first
 place shouldn't be handed to it by default just because the invoking
 shell happened to have them set. Fix: the child's environment is built
 from an allow-list before `exec`, not inherited wholesale; the socket
-paths above getting hidden makes some of these moot anyway (no socket
+paths above being absent makes some of these moot anyway (no socket
 there to use even if the path leaked), but the variable itself
 shouldn't leak either.
 
@@ -538,11 +551,9 @@ static:                     # Landlock + seccomp — read once at session start.
     # into `write` because these are always-present host device nodes,
     # not writable project paths.
     devices: [ "/dev/null", "/dev/tty", "/dev/urandom" ]
-    # Never mounted into the namespace at all - empty tmpfs over-mount,
-    # same mechanism for all of these (§5.1, §5.7). /run and /var/run
-    # close the pathname-socket gap (docker.sock, ssh-agent, D-Bus) that
-    # plain path-hiding of ~/.ssh/~/.aws alone doesn't address -
-    # $XDG_RUNTIME_DIR isn't listed separately: it's already under /run.
+    # Replaced with an empty directory, even inside a path exposed above
+    # (§5.1). None of these is exposed by this profile; they're listed so
+    # that exposing a path above one of them can't reveal it (§5.7).
     hide:
       - "~/.ssh"
       - "~/.aws"
@@ -718,45 +729,60 @@ be blocked if the seccomp filter went on too early:
    the signal itself — so the sandbox can never outlive the outer
    process, even if outer is killed uncleanly with no chance to relay
    anything.
-5. PID 1 builds the mount namespace, still without exec'ing, **in a
-   specific order: shallowest path first, `hide` entries last.** A
-   previous draft dropped this ordering rule on the theory that
-   `mount_setattr(2)`'s `AT_RECURSIVE`/`MOUNT_ATTR_RDONLY` (added in
-   Linux 5.12, used here instead of the legacy `mount(2)`'s
-   `MS_REMOUNT|MS_REC`, which doesn't actually apply recursively despite
-   accepting the flag) made ordering moot. That reasoning had it
-   backwards: `mount_setattr`'s recursion is specifically designed to
-   *work correctly*, which means it genuinely sweeps every submount that
-   already exists underneath the target path *at the moment it's
-   called*. Mount `~/.cargo/registry` (rw, §6) before running the
-   recursive read-only on `~/.cargo`, and that correctly-working
-   recursion sweeps the already-existing registry submount right along
-   with it — the ordering requirement comes from the mechanism working
-   as designed, not from it being broken. Shallowest-first for
-   `read`/`write`/`devices` avoids this (an enclosing path's recursive
-   read-only step runs before anything more specific is mounted on top
-   of it, so there's nothing nested yet for that sweep to catch); `hide`
-   entries run last of all, unconditionally, so hiding a path is always
-   the final word on it regardless of what depth it's at — nothing
-   mounted earlier can leave a hole a later, more specific mount could
-   have otherwise re-exposed. Concretely: make `/` recursively private
-   (`MS_PRIVATE`, so none of this leaks back into the host's mount
-   table); bind-mount cwd rw; bind-mount every `filesystem.read` entry
-   read-only, shallowest first, **except `/proc`** — that entry doesn't
-   mean "bind-mount the host's real `/proc`" at all, it exists purely to
-   grant Landlock permission (step 7) for whatever ends up mounted at
-   that path once everything's done; the actual content comes only from
-   mounting a fresh `/proc` (the inherited one still describes the
-   host's processes, not this namespace's, and bind-mounting it would
-   defeat the whole point of §6's "safe to read broadly" comment).
-   Bind-mount `filesystem.devices` entries rw (§6); mount a **private,
-   empty tmpfs** at `/tmp` and at every `hide` entry (§5.7 — not a
-   bind-mount of the host's real path for either case), these last. Each profile
-   path is canonicalized (symlinks resolved) before use, same as §5.6's
-   check on the profile path itself; an entry that doesn't exist on this
-   particular host (`~/.gitconfig` with no global git config set up,
+5. PID 1 builds the new root (§5.1), still without exec'ing:
+
+   1. Make every mount recursively private (`MS_PRIVATE`), so none of
+      this leaks back into the host's mount table.
+   2. Mount an empty tmpfs and `pivot_root` into it, keeping the host's
+      root reachable at a temporary directory inside the new one.
+   3. Mount a fresh `/proc` and a private tmpfs at `/tmp`. These stand in
+      for the profile's `/proc` and `/tmp` entries, which are never
+      bind-mounted from the host: they only grant Landlock access
+      (step 7). `/proc` has to come before substep 7, because the kernel
+      refuses a new one if no existing `/proc` is visible. Add the usual
+      `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` links
+      into `/proc`, since the host's `/dev` isn't there to provide them.
+   4. Create every symlink, and every file or directory to mount onto,
+      that the next substep needs. Doing all of this before the first
+      bind mount guarantees that nothing is ever created on the host:
+      so far, the new root and `/tmp` contain only tmpfs.
+   5. Bind-mount cwd and every `read`, `write` and `devices` path from
+      the host's root, **shallowest path first**. Each `read` path is
+      then made read-only, with everything below it, using
+      `mount_setattr(2)`'s `AT_RECURSIVE`/`MOUNT_ATTR_RDONLY` (Linux
+      5.12; the legacy `mount(2)` flags don't apply recursively). The
+      order matters because that also catches any mount already below
+      the path: if `~/.cargo/registry` (`write`) were mounted before
+      `~/.cargo` (`read`), it would end up hidden or read-only.
+   6. Mount an empty, **read-only** tmpfs over each `hide` path that
+      exists in the new root. These come after every bind mount, so that
+      nothing can re-expose a hidden path.
+   7. Detach the host's root (`umount2` with `MNT_DETACH`) and remove the
+      directory it was on. From here on, only what was added exists.
+   8. Make the new root itself read-only, **without** `AT_RECURSIVE`,
+      which would also make cwd and every other writable mount
+      read-only. The new root is only scaffolding, and without this a
+      write to an unlisted path would appear to succeed and then vanish
+      at exit. It comes after 7, which still has a directory to remove.
+   9. `chdir` to cwd by path. PID 1's working directory is still the one
+      it inherited from the host, which would otherwise remain usable.
+
+   Outer resolves all the paths before `clone()`. An entry that doesn't
+   exist on this host (`~/.gitconfig` with no global git config set up,
    `~/.rustup` without `rustup` installed) is **skipped with a warning,
-   not a startup failure**.
+   not a startup failure**. Where a path goes through a symlink (`/bin`
+   → `usr/bin`), its target is bind-mounted and the symlink is recreated
+   in the new root, so that both names work.
+
+   Outer then refuses to start, comparing resolved paths, if:
+
+   - **cwd is a `hide` path or inside one.** The agent would find its
+     working directory empty or missing.
+   - **cwd is `/tmp` itself.** Bind-mounting it would replace the private
+     `/tmp` with the host's. A directory inside `/tmp` is fine.
+   - **cwd or a profile path is `/`**, which would replace the new root
+     with the host's, **or is inside `/proc`**, which would expose the
+     host's. cwd can't be `/proc` either.
 6. Bring up `lo` in the new network namespace — it starts down.
 7. `landlock_restrict_self()`, **after** the mounts above are finalized:
    the ruleset has to describe the filesystem view that will actually
@@ -977,9 +1003,10 @@ handling), `serde`/`serde_yaml` (profile parsing), `clap` (CLI),
 1. **M0** — workspace scaffold, YAML profile parsing, no enforcement:
    `playard -- <cmd>` just execs the command. Proves the CLI UX and
    profile model.
-2. **M1** — namespaces + Landlock + seccomp, no eBPF, no cgroups, no file
-   capabilities. All three mechanisms are unprivileged by design (§5.1,
-   §5.5) — **no `sudo` anywhere in M1**, just a normal binary run as
+2. **M1** — namespaces (including a minimal root) + Landlock + seccomp,
+   no eBPF, no cgroups, no file capabilities. All three mechanisms are
+   unprivileged by design (§5.1, §5.5) — **no `sudo` anywhere in M1**,
+   just a normal binary run as
    yourself. Network is not yet filtered by policy; the sandboxed
    process's fresh `NEWNET` namespace simply has no veth/resolver wired
    up yet, so it ends up with isolated loopback only and zero *IP*
@@ -987,8 +1014,8 @@ handling), `serde`/`serde_yaml` (profile parsing), `clap` (CLI),
    yet, not a feature. That's IP connectivity specifically, though, not
    "nothing is reachable": pathname UNIX sockets (`docker.sock`,
    `ssh-agent`) are a wholly separate vector that the network namespace
-   does nothing about at all — closing those is the filesystem `hide`
-   list's job (§5.7), not the netns's. Useful and shippable on its own
+   does nothing about at all — closing those is the minimal root's job
+   (§5.1, §5.7), not the netns's. Useful and shippable on its own
    regardless.
 3. **M2** — `playard-helper` with real file capabilities, cgroup creation,
    eBPF network filtering, bpffs pinning.
@@ -1021,6 +1048,11 @@ M1 is done when all of these pass, with the default profile from §6:
 
 **Escape attempts — every one of these has to fail:**
 - Reading `~/.ssh/id_*` or `~/.aws/credentials`.
+- Seeing any path the profile doesn't list, or reaching the host's
+  original root.
+- Reading a `hide` path inside an exposed one, including when playard is
+  started from that path or from inside it.
+- Seeing the host's `/tmp` by starting playard in `/tmp`.
 - Writing or truncating a file outside cwd, including under a `read`
   path (the truncate case specifically exercises §5.1's ABI-v2 gap —
   it must be caught by the read-only bind mount, since Landlock itself
@@ -1031,7 +1063,7 @@ M1 is done when all of these pass, with the default profile from §6:
   `cwd == /` cases specifically, to confirm the single general rule
   actually subsumes both rather than needing separate handling.
 - Connecting to `/var/run/docker.sock` or `$SSH_AUTH_SOCK` (§5.7) — both
-  must be unreachable (hidden, not merely access-denied).
+  must be unreachable (absent, not merely access-denied).
 - A process started with the full, un-filtered host environment
   checked beforehand must **not** see `SSH_AUTH_SOCK`, `DBUS_*`,
   `AWS_*`, or `GITHUB_TOKEN` once inside the sandbox (§5.7's allow-list).
@@ -1072,10 +1104,6 @@ M1 is done when all of these pass, with the default profile from §6:
   implicitly zero) sees a mismatch and lets it through. Mask before
   comparing, not just for `TIOCSTI` but for any `ioctl` request-code
   check.
-- **More pathname sockets under `$HOME` than §5.7 named** —
-  `~/.gnupg/S.gpg-agent` (gpg-agent), `~/.1password/agent.sock` (1Password),
-  and likely others in the same class; add to `hide` as found, same
-  mechanism, no new design needed.
 - **§5.6 only checks ancestors, not descendants, of
   `~/.config/playard`** — a `write` path that's *inside*
   `~/.config/playard` (e.g. a profile pointing `write` at
@@ -1113,16 +1141,6 @@ M1 is done when all of these pass, with the default profile from §6:
   `CARGO_HOME`/config dir instead of sharing the user's real `~/.cargo`
   wholesale, so a compromised cache can't poison anything the sandbox
   doesn't own. Not built now.
-- **Deny-list root (host root with holes punched) → allow-list root.**
-  M1's mount namespace is still "the host's real root, with specific
-  paths bound over or hidden" (§5.1, §5.7) — correct for the paths we've
-  actually thought of, but structurally it's one missed `hide` entry
-  away from exposing something, the same shape of bug §5.7 just fixed
-  for sockets specifically. The longer-term, more robust fix is
-  `pivot_root` into a minimal root built *only* from the profile's
-  allow-listed paths — nothing is reachable unless it was explicitly
-  added, rather than everything being reachable unless explicitly
-  removed. More machinery than M1 needs; real future work.
 - **User-defined syscall rules** — only built-in presets for now. The
   planned shape is to adjust a preset by syscall name rather than write
   a list from scratch: `syscalls.extra_deny` (always accepted, since it
