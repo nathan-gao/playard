@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -117,6 +118,100 @@ fn makes_every_mount_private() {
     assert!(output.status.success());
     let mounts = stdout(&output);
     assert!(!mounts.contains(" shared:") && !mounts.contains(" master:"));
+}
+
+#[test]
+fn has_a_private_tmp() {
+    let host_file = format!("/tmp/playard-test-host-{}", std::process::id());
+    let sandbox_file = format!("/tmp/playard-test-sandbox-{}", std::process::id());
+    std::fs::write(&host_file, "").unwrap();
+
+    let script = format!("ls -A /tmp; touch {sandbox_file}");
+    let output = playard(&["--", "sh", "-c", &script]);
+    std::fs::remove_file(&host_file).unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "");
+    assert!(!Path::new(&sandbox_file).exists());
+}
+
+#[test]
+fn hides_ssh_keys_and_run_by_default() {
+    let home = test_dir("default-home");
+    std::fs::create_dir(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_test"), "secret").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_playard"))
+        .args(["--", "sh", "-c", "ls -A ~/.ssh && ls -A /run"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "");
+    assert!(home.join(".ssh/id_test").exists());
+}
+
+#[test]
+fn hides_what_the_given_profile_says() {
+    let dir = test_dir("custom-profile");
+    std::fs::create_dir_all(dir.join("secret/nested")).unwrap();
+    std::fs::create_dir(dir.join("visible")).unwrap();
+    std::fs::write(dir.join("visible/file"), "").unwrap();
+
+    // Listing a directory and its own subdirectory has to work too, as does
+    // a path that doesn't exist.
+    let dir = dir.display();
+    let profile = format!(
+        r#"
+static:
+  filesystem:
+    hide: [ "{dir}/secret/nested", "{dir}/secret", "{dir}/missing" ]
+  syscalls:
+    preset: coding-agent
+dynamic:
+  network:
+    default: deny
+  resources: {{}}
+"#
+    );
+    let profile_path = format!("{dir}/profile.yaml");
+    std::fs::write(&profile_path, profile).unwrap();
+
+    let script = format!("ls -A {dir}/secret; ls -A {dir}/visible");
+    let output = playard(&["--profile", &profile_path, "--", "sh", "-c", &script]);
+
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "file");
+    assert!(stderr(&output).contains(&format!("{dir}/missing")));
+}
+
+#[test]
+fn refuses_to_start_inside_a_hidden_directory() {
+    let home = test_dir("hidden-cwd-home");
+    let cwd = home.join(".ssh/keys");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("id_test"), "secret").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_playard"))
+        .args(["--", "cat", "id_test"])
+        .env("HOME", &home)
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("working directory"));
+}
+
+/// A new, empty directory for one test. Not in /tmp, which the sandbox
+/// replaces.
+fn test_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[test]

@@ -1,10 +1,11 @@
 //! `playard` - runs a command in a child process. The sandboxing around
 //! that child is added step by step in M1 (design.md §7.1).
 
+mod mounts;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use nix::errno::Errno;
-use nix::mount::{MsFlags, mount};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::prctl;
 use nix::sys::signal::Signal;
@@ -40,20 +41,21 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Not enforced yet, but a broken profile is already an error.
-    let _profile = match &cli.profile {
+    let profile = match &cli.profile {
         Some(path) => Profile::load_file(path)
             .with_context(|| format!("loading profile {}", path.display()))?,
         None => Profile::built_in()?,
     };
 
-    let code = run(&cli.command)?;
+    let hidden = mounts::hidden_paths(&profile.static_rules.filesystem)?;
+
+    let code = run(&cli.command, &hidden)?;
     std::process::exit(code);
 }
 
 /// Runs `command` in a child process and returns the exit code playard
 /// should exit with: the child's own code, or 128 + N if signal N killed it.
-fn run(command: &[String]) -> Result<i32> {
+fn run(command: &[String], hidden: &[PathBuf]) -> Result<i32> {
     // Built before cloning, so the child has nothing left to do but exec.
     let args: Vec<CString> = command
         .iter()
@@ -69,7 +71,7 @@ fn run(command: &[String]) -> Result<i32> {
     let pid = clone_child()?;
     if pid == 0 {
         drop(writer);
-        run_pid1(&mut reader, &args);
+        run_pid1(&mut reader, &args, hidden);
     }
     let pid = Pid::from_raw(pid);
 
@@ -113,7 +115,7 @@ fn clone_child() -> Result<libc::pid_t> {
 /// A dedicated PID 1 is needed because PID 1 inherits every orphaned
 /// process in the namespace, and the whole namespace dies when it exits.
 /// The command itself was never written to take on either job.
-fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
+fn run_pid1(reader: &mut io::PipeReader, args: &[CString], hidden: &[PathBuf]) -> ! {
     // Set before waiting on the pipe: if outer dies after this, the kernel
     // kills us; if it had already died, wait_for_release notices.
     if let Err(e) = prctl::set_pdeathsig(Signal::SIGKILL) {
@@ -128,7 +130,7 @@ fn run_pid1(reader: &mut io::PipeReader, args: &[CString]) -> ! {
         exit_child(1, "");
     }
 
-    if let Err(e) = set_up_mounts() {
+    if let Err(e) = mounts::set_up(hidden) {
         exit_child(1, &format!("setting up mounts: {e:#}"));
     }
     if let Err(e) = bring_up_loopback() {
@@ -175,20 +177,6 @@ fn wait_for_release(reader: &mut io::PipeReader) -> bool {
         .revents()
         .is_some_and(|events| events.contains(PollFlags::POLLHUP));
     !hung_up
-}
-
-/// Sets up the sandbox's view of the filesystem (design.md §7.1 step 5).
-fn set_up_mounts() -> Result<()> {
-    const NONE: Option<&str> = None;
-
-    // Cut the link to the host's mounts, so changes to either side's mounts
-    // don't show up on the other.
-    let private = MsFlags::MS_PRIVATE | MsFlags::MS_REC;
-    mount(NONE, "/", NONE, private, NONE).context("making mounts private")?;
-
-    // The /proc we start with still shows the host's processes.
-    let proc_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
-    mount(Some("proc"), "/proc", Some("proc"), proc_flags, NONE).context("mounting /proc")
 }
 
 /// Turns on `lo`, which starts out down in a new network namespace. The
