@@ -136,54 +136,164 @@ fn has_a_private_tmp() {
 }
 
 #[test]
-fn hides_ssh_keys_and_run_by_default() {
+fn default_profile_does_not_expose_ssh_keys_or_run() {
     let home = test_dir("default-home");
     std::fs::create_dir(home.join(".ssh")).unwrap();
-    std::fs::write(home.join(".ssh/id_test"), "secret").unwrap();
+    assert!(Path::new("/run").exists());
 
     let output = Command::new(env!("CARGO_BIN_EXE_playard"))
-        .args(["--", "sh", "-c", "ls -A ~/.ssh && ls -A /run"])
+        .args(["--", "sh", "-c", "[ ! -e ~/.ssh ] && [ ! -e /run ]"])
         .env("HOME", &home)
         .output()
         .unwrap();
-
     assert!(output.status.success());
-    assert_eq!(stdout(&output), "");
-    assert!(home.join(".ssh/id_test").exists());
 }
 
-#[test]
-fn hides_what_the_given_profile_says() {
-    let dir = test_dir("custom-profile");
-    std::fs::create_dir_all(dir.join("secret/nested")).unwrap();
-    std::fs::create_dir(dir.join("visible")).unwrap();
-    std::fs::write(dir.join("visible/file"), "").unwrap();
+/// Directories for trying out a profile, each containing a `file` to read
+/// and a program to `run`. Scripts start in `project`.
+struct Playground {
+    dir: PathBuf,
+}
 
-    // Listing a directory and its own subdirectory has to work too, as does
-    // a path that doesn't exist.
-    let dir = dir.display();
-    let profile = format!(
-        r#"
+impl Playground {
+    fn new(dir: PathBuf) -> Playground {
+        let setup = r#"
+            for d in project read read/writable read/hidden read/hidden/nested \
+                     write write/hidden unlisted; do
+                mkdir -p $d
+                echo data > $d/file
+                printf '#!/bin/sh\necho ran\n' > $d/run
+                chmod +x $d/run
+            done
+            ln -s read link
+            cat > profile.yaml <<END
 static:
   filesystem:
-    hide: [ "{dir}/secret/nested", "{dir}/secret", "{dir}/missing" ]
+    read: [ /usr, /bin, /lib, /lib64, /etc/ld.so.cache, "$PWD/link", ../read ]
+    write: [ ../read/writable, ../write ]
+    devices: [ /dev/null ]
+    hide: [ ../read/hidden/nested, ../read/hidden, ../write/hidden, ../missing ]
   syscalls:
     preset: coding-agent
 dynamic:
   network:
     default: deny
-  resources: {{}}
-"#
-    );
-    let profile_path = format!("{dir}/profile.yaml");
-    std::fs::write(&profile_path, profile).unwrap();
+  resources: {}
+END"#;
+        let status = Command::new("sh").args(["-c", setup]).current_dir(&dir).status();
+        assert!(status.unwrap().success());
+        Playground { dir }
+    }
 
-    let script = format!("ls -A {dir}/secret; ls -A {dir}/visible");
-    let output = playard(&["--profile", &profile_path, "--", "sh", "-c", &script]);
+    fn outside(&self, script: &str) -> Output {
+        self.run(Command::new("sh").args(["-c", script]))
+    }
 
+    fn inside(&self, script: &str) -> Output {
+        self.run(
+            Command::new(env!("CARGO_BIN_EXE_playard"))
+                .args(["--profile", "../profile.yaml", "--", "sh", "-c", script]),
+        )
+    }
+
+    fn run(&self, command: &mut Command) -> Output {
+        command.current_dir(self.dir.join("project")).output().unwrap()
+    }
+
+    /// Checks that a script is stopped by the sandbox, and by nothing else.
+    fn assert_blocked(&self, script: &str) {
+        assert!(self.outside(script).status.success(), "fails anyway: {script}");
+        assert!(!self.inside(script).status.success(), "not blocked: {script}");
+    }
+
+    fn assert_allowed(&self, script: &str) {
+        let output = self.inside(script);
+        assert!(output.status.success(), "blocked: {script}: {}", stderr(&output));
+    }
+}
+
+#[test]
+fn exposes_what_the_profile_lists() {
+    let playground = Playground::new(test_dir("exposed"));
+    for dir in ["project", "read", "read/writable", "write", "link"] {
+        playground.assert_allowed(&format!("cat ../{dir}/file"));
+        playground.assert_allowed(&format!("../{dir}/run"));
+    }
+}
+
+#[test]
+fn writes_go_to_the_real_files() {
+    let playground = Playground::new(test_dir("writes"));
+    for dir in ["project", "read/writable", "write"] {
+        playground.assert_allowed(&format!("echo new > ../{dir}/new"));
+        assert!(playground.dir.join(dir).join("new").exists());
+    }
+}
+
+#[test]
+fn does_not_expose_anything_else() {
+    let playground = Playground::new(test_dir("unlisted"));
+    playground.assert_blocked("cat ../unlisted/file");
+    playground.assert_blocked("../unlisted/run");
+    playground.assert_blocked("ls -d ../unlisted");
+    for path in ["/boot", "/run", "/var", "/etc/fstab"] {
+        playground.assert_blocked(&format!("ls -d {path}"));
+    }
+}
+
+#[test]
+fn empties_hidden_directories() {
+    let playground = Playground::new(test_dir("hidden"));
+    for dir in ["read/hidden", "write/hidden"] {
+        playground.assert_blocked(&format!("cat ../{dir}/file"));
+        playground.assert_blocked(&format!("../{dir}/run"));
+
+        let output = playground.inside(&format!("ls -A ../{dir}"));
+        assert!(output.status.success());
+        assert_eq!(stdout(&output), "");
+    }
+}
+
+#[test]
+fn warns_about_a_path_that_does_not_exist() {
+    let playground = Playground::new(test_dir("missing"));
+    let output = playground.inside("true");
     assert!(output.status.success());
-    assert_eq!(stdout(&output), "file");
-    assert!(stderr(&output).contains(&format!("{dir}/missing")));
+    assert!(stderr(&output).contains("skipping ../missing"));
+}
+
+#[test]
+fn detaches_the_hosts_root() {
+    let playground = Playground::new(test_dir("detached"));
+    let output = playground.inside("ls -A /");
+    assert!(output.status.success());
+    assert!(!stdout(&output).contains(".host"));
+
+    let output = playground.inside("cat /proc/self/mountinfo");
+    assert!(output.status.success());
+    assert!(!stdout(&output).contains("/.host"));
+}
+
+#[test]
+fn provides_the_usual_dev_links() {
+    let playground = Playground::new(test_dir("dev-links"));
+    playground.assert_allowed("echo hi | cat /dev/stdin > /dev/null");
+    playground.assert_allowed("bash -c 'cat <(echo hi)'");
+}
+
+#[test]
+fn works_in_a_project_under_tmp() {
+    let dir = PathBuf::from(format!("/tmp/playard-test-project-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let playground = Playground::new(dir.clone());
+
+    // Absolute paths, because the old working directory could still work
+    // through relative ones.
+    playground.assert_allowed("cat $PWD/file && echo new > $PWD/new");
+    assert!(dir.join("project/new").exists());
+    playground.assert_blocked("cat ../unlisted/file");
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

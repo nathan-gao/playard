@@ -1,13 +1,27 @@
 //! The sandbox's view of the filesystem (design.md §7.1 step 5).
 
 use anyhow::{Context, Result, ensure};
-use nix::mount::{MsFlags, mount};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
+use nix::unistd::pivot_root;
 use playard_common::FilesystemRules;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::os::unix::fs::symlink;
+use std::path::{Component, Path, PathBuf};
 use std::{env, fs, io};
 
 const NONE: Option<&str> = None;
+
+/// Where the host's root is kept while we mount things from it.
+const HOST: &str = "/.host";
+
+/// Symlinks programs expect to find in /dev.
+const DEV_LINKS: [(&str, &str); 4] = [
+    ("/dev/fd", "/proc/self/fd"),
+    ("/dev/stdin", "/proc/self/fd/0"),
+    ("/dev/stdout", "/proc/self/fd/1"),
+    ("/dev/stderr", "/proc/self/fd/2"),
+];
 
 #[derive(Debug, PartialEq)]
 pub enum Access {
@@ -21,8 +35,9 @@ pub enum Access {
 pub struct MountPlan {
     /// The paths to expose. The map keeps them sorted, so a directory always
     /// comes before anything inside it.
-    #[allow(dead_code)] // Until the next step mounts them.
     binds: BTreeMap<PathBuf, Access>,
+    /// The symlinks to create, and what each one points to.
+    links: BTreeMap<PathBuf, PathBuf>,
     /// The directories to replace with empty ones. The set keeps them sorted
     /// and without duplicates.
     hidden: BTreeSet<PathBuf>,
@@ -66,8 +81,21 @@ impl MountPlan {
             );
         }
 
+        let mut links = BTreeMap::new();
+        for path in [&rules.read, &rules.write, &rules.devices].into_iter().flatten() {
+            // A path that leads nowhere is skipped, and so are its links.
+            if resolve(path, cwd, home)?.is_some() {
+                find_links(&expand(path, cwd, home), &mut links)?;
+            }
+        }
+        // The sandbox provides these two itself.
+        links.retain(|link, _| link != "/tmp" && !link.starts_with("/proc"));
+        for (link, target) in DEV_LINKS {
+            links.insert(link.into(), target.into());
+        }
+
         let cwd = cwd.to_path_buf();
-        Ok(MountPlan { binds, hidden, cwd })
+        Ok(MountPlan { binds, links, hidden, cwd })
     }
 }
 
@@ -101,15 +129,42 @@ fn resolve_all(paths: &[String], cwd: &Path, home: &Path) -> Result<Vec<PathBuf>
 /// Turns a path from a profile into an absolute one, with `~` expanded and
 /// symlinks resolved. None if it doesn't exist.
 fn resolve(path: &str, cwd: &Path, home: &Path) -> Result<Option<PathBuf>> {
-    let full = match Path::new(path).strip_prefix("~") {
-        Ok(rest) => home.join(rest),
-        Err(_) => cwd.join(path), // just `path`, if it's absolute
-    };
+    let full = expand(path, cwd, home);
     match fs::canonicalize(&full) {
         Ok(path) => Ok(Some(path)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("resolving {}", full.display())),
     }
+}
+
+fn expand(path: &str, cwd: &Path, home: &Path) -> PathBuf {
+    match Path::new(path).strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => cwd.join(path), // just `path`, if it's absolute
+    }
+}
+
+/// Follows `path`, adding every symlink on the way to `links`. Returns where
+/// it leads.
+fn find_links(path: &Path, links: &mut BTreeMap<PathBuf, PathBuf>) -> Result<PathBuf> {
+    let mut real = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => real.push(name),
+            Component::ParentDir => {
+                real.pop();
+            }
+            _ => {}
+        }
+        if real.is_symlink() {
+            let target = fs::read_link(&real)
+                .with_context(|| format!("reading the symlink {}", real.display()))?;
+            links.insert(real.clone(), target.clone());
+            real.pop();
+            real = find_links(&real.join(target), links)?;
+        }
+    }
+    Ok(real)
 }
 
 /// Mounts everything. Runs in PID 1, before the command starts.
@@ -119,23 +174,84 @@ pub fn set_up(plan: &MountPlan) -> Result<()> {
     let private = MsFlags::MS_PRIVATE | MsFlags::MS_REC;
     mount(NONE, "/", NONE, private, NONE).context("making mounts private")?;
 
-    // The /proc we start with still shows the host's processes.
+    enter_new_root().context("switching to the new root")?;
+
+    // The host's /proc shows the host's processes.
+    fs::create_dir("/proc").context("creating /proc")?;
     let proc_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
     mount(Some("proc"), "/proc", Some("proc"), proc_flags, NONE).context("mounting /proc")?;
 
+    fs::create_dir("/tmp").context("creating /tmp")?;
     mount_empty(Path::new("/tmp"))?;
+
+    // Before the first bind mount, so this can't create anything on the host.
+    for (link, target) in &plan.links {
+        create_link(link, target).with_context(|| format!("creating {}", link.display()))?;
+    }
+    for path in plan.binds.keys() {
+        create_mount_point(path).with_context(|| format!("creating {}", path.display()))?;
+    }
+
+    for path in plan.binds.keys() {
+        let flags = MsFlags::MS_BIND | MsFlags::MS_REC;
+        mount(Some(&on_host(path)), path, NONE, flags, NONE)
+            .with_context(|| format!("exposing {}", path.display()))?;
+    }
     for path in &plan.hidden {
-        // It can be gone already, if it's inside another hidden path.
+        // Usually it doesn't: it wasn't exposed in the first place.
         let exists = path.try_exists();
         if exists.with_context(|| format!("checking {}", path.display()))? {
             mount_empty(path)?;
         }
     }
 
-    // Our working directory is still the one from before the mounts, even if
-    // it's now hidden. Entering it again by path fails in that case.
+    umount2(HOST, MntFlags::MNT_DETACH).context("detaching the host's root")?;
+    fs::remove_dir(HOST).context("removing the host root's mount point")?;
+
     env::set_current_dir(&plan.cwd)
         .with_context(|| format!("entering the working directory {}", plan.cwd.display()))
+}
+
+/// Makes an empty directory the root, with the host's root moved to `HOST`.
+fn enter_new_root() -> Result<()> {
+    // The new root has to be mounted somewhere first. It leaves /tmp again
+    // when it becomes the root.
+    mount_empty(Path::new("/tmp"))?;
+    let host = format!("/tmp{HOST}");
+    fs::create_dir(&host)?;
+    pivot_root("/tmp", host.as_str())?;
+    env::set_current_dir("/")?;
+    Ok(())
+}
+
+/// Where the host's `path` is, while the host's root is still around.
+fn on_host(path: &Path) -> PathBuf {
+    let mut full = OsString::from(HOST);
+    full.push(path); // `path` is absolute, so this can't use Path::join
+    full.into()
+}
+
+fn create_link(link: &Path, target: &Path) -> io::Result<()> {
+    create_parent(link)?;
+    symlink(target, link)
+}
+
+/// Creates what a bind mount of `path` needs to exist: a directory for a
+/// directory, and a file for anything else.
+fn create_mount_point(path: &Path) -> io::Result<()> {
+    if on_host(path).is_dir() {
+        return fs::create_dir_all(path);
+    }
+    create_parent(path)?;
+    fs::File::create(path)?;
+    Ok(())
+}
+
+fn create_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(parent) => fs::create_dir_all(parent),
+        None => Ok(()),
+    }
 }
 
 /// Mounts a tmpfs, an empty directory kept in memory, over `path`.
@@ -177,6 +293,33 @@ mod tests {
             ("/usr/share".into(), Access::Write),
         ];
         assert_eq!(binds(&rules), expected);
+    }
+
+    #[test]
+    fn records_the_symlinks_on_the_way_to_a_path() {
+        let dir = env::temp_dir().join(format!("playard-links-{}", std::process::id()));
+        fs::create_dir_all(dir.join("real")).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        // A chain of relative links, one broken link, and one that works but
+        // is followed by something missing.
+        for (link, target) in [("a", "b"), ("b", "real"), ("broken", "gone"), ("c", "real")] {
+            symlink(target, dir.join(link)).unwrap();
+        }
+        let path = |name: &str| dir.join(name).display().to_string();
+        let rules = FilesystemRules {
+            read: vec![path("a"), path("broken"), path("c/missing")],
+            ..Default::default()
+        };
+
+        let mut links = plan(&rules).unwrap().links;
+        fs::remove_dir_all(&dir).unwrap();
+
+        links.retain(|link, _| link.starts_with(&dir));
+        let expected = BTreeMap::from([
+            (dir.join("a"), PathBuf::from("b")),
+            (dir.join("b"), PathBuf::from("real")),
+        ]);
+        assert_eq!(links, expected);
     }
 
     #[test]
