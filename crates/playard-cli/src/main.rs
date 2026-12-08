@@ -53,6 +53,12 @@ fn main() -> Result<()> {
     let home = env::home_dir().context("finding the home directory")?;
     let plan = MountPlan::new(&profile.static_rules.filesystem, &cwd, &home)?;
 
+    // Otherwise the command could give itself more access for next time.
+    plan.check_protected(&home.join(".config/playard"))?;
+    if let Some(path) = &cli.profile {
+        plan.check_protected(&cwd.join(path))?;
+    }
+
     let code = run(&cli.command, &plan)?;
     std::process::exit(code);
 }

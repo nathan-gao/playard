@@ -170,7 +170,7 @@ impl Playground {
 static:
   filesystem:
     read: [ /usr, /bin, /lib, /lib64, /etc/ld.so.cache, "$PWD/link", ../read ]
-    write: [ ../read/writable, ../write ]
+    write: [ ., ../read/writable, ../write ]
     devices: [ /dev/null ]
     hide: [ ../read/hidden/nested, ../read/hidden, ../write/hidden, ../missing ]
   syscalls:
@@ -351,6 +351,63 @@ fn refuses_to_start_in_a_hidden_directory() {
         assert_eq!(stdout(&output), "");
         assert!(stderr(&output).contains("is hidden by the profile"));
     }
+}
+
+#[test]
+fn refuses_to_start_if_the_profile_could_be_changed() {
+    let playground = Playground::new(test_dir("unsafe-profile"));
+    let setup = "cp ../profile.yaml . && cp ../profile.yaml ../write/ &&
+        ln -s ../profile.yaml link-to-outside.yaml &&
+        ln -s project/profile.yaml ../link-to-inside.yaml";
+    assert!(playground.outside(setup).status.success());
+
+    let start = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_playard"));
+        playground.run(command.args(args).args(["--", "echo", "started"]))
+    };
+    for profile in [
+        "profile.yaml",
+        "../write/profile.yaml",
+        // The agent could replace the link itself.
+        "link-to-outside.yaml",
+        "../link-to-inside.yaml",
+    ] {
+        let output = start(&["--profile", profile]);
+        assert_eq!(output.status.code(), Some(1), "{profile}");
+        assert_eq!(stdout(&output), "", "{profile}");
+        assert!(stderr(&output).contains("could change"), "{profile}");
+    }
+
+    let output = start(&["--profile", "../profile.yaml"]);
+    assert_eq!(stdout(&output), "started");
+
+    // It's fine in the working directory, if that's read-only.
+    let path = playground.dir.join("project/profile.yaml");
+    let rules = std::fs::read_to_string(&path).unwrap();
+    let rules = rules.replace("write: [ .,", "write: [").replace("read: [", "read: [ .,");
+    std::fs::write(&path, rules).unwrap();
+    assert_eq!(stdout(&start(&["--profile", "profile.yaml"])), "started");
+}
+
+#[test]
+fn refuses_to_start_if_its_config_could_be_changed() {
+    let home = test_dir("unsafe-home");
+    std::fs::create_dir(home.join("project")).unwrap();
+    let start = |cwd: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_playard"))
+            .args(["--", "echo", "started"])
+            .env("HOME", &home)
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+    };
+
+    // ~/.config/playard doesn't exist yet, but the agent could create it.
+    let output = start(&home);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("could change"));
+
+    assert_eq!(stdout(&start(&home.join("project"))), "started");
 }
 
 /// A new, empty directory for one test. Not in /tmp, which the sandbox

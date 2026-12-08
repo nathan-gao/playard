@@ -69,7 +69,6 @@ impl MountPlan {
         for path in resolve_all(&rules.devices, cwd, home)? {
             binds.insert(path, Access::Write);
         }
-        binds.insert(cwd.to_path_buf(), Access::Write);
 
         // The sandbox gets its own /proc and /tmp, never the host's.
         binds.remove(Path::new("/proc"));
@@ -81,6 +80,11 @@ impl MountPlan {
                 path.display()
             );
         }
+        ensure!(
+            binds.keys().any(|path| cwd.starts_with(path)),
+            "the profile doesn't expose the working directory {}",
+            cwd.display()
+        );
 
         let mut links = BTreeMap::new();
         for path in [&rules.read, &rules.write, &rules.devices].into_iter().flatten() {
@@ -97,6 +101,28 @@ impl MountPlan {
 
         let cwd = cwd.to_path_buf();
         Ok(MountPlan { binds, links, hidden, cwd })
+    }
+
+    /// Fails if the sandbox could change what's at `path` on the host, which
+    /// doesn't have to exist (design.md §5.6).
+    pub fn check_protected(&self, path: &Path) -> Result<()> {
+        // Replacing a symlink on the way there would be enough, so those
+        // need protecting too.
+        let mut links = BTreeMap::new();
+        let real = find_links(path, &mut links)?;
+
+        for protected in links.keys().chain([&real]) {
+            for (writable, access) in &self.binds {
+                let overlaps = protected.starts_with(writable) || writable.starts_with(protected);
+                ensure!(
+                    *access == Access::Read || !overlaps,
+                    "the command could change {}, because {} is writable",
+                    path.display(),
+                    writable.display()
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -148,24 +174,34 @@ fn expand(path: &str, cwd: &Path, home: &Path) -> PathBuf {
 /// Follows `path`, adding every symlink on the way to `links`. Returns where
 /// it leads.
 fn find_links(path: &Path, links: &mut BTreeMap<PathBuf, PathBuf>) -> Result<PathBuf> {
-    let mut real = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            Component::Normal(name) => real.push(name),
-            Component::ParentDir => {
-                real.pop();
+    fn follow(path: &Path, links: &mut BTreeMap<PathBuf, PathBuf>) -> Result<PathBuf> {
+        let mut real = PathBuf::from("/");
+        for component in path.components() {
+            match component {
+                Component::Normal(name) => real.push(name),
+                Component::ParentDir => {
+                    real.pop();
+                }
+                _ => {}
             }
-            _ => {}
+            if real.is_symlink() {
+                let target = fs::read_link(&real)
+                    .with_context(|| format!("reading the symlink {}", real.display()))?;
+                links.insert(real.clone(), target.clone());
+                real.pop();
+                real = follow(&real.join(target), links)?;
+            }
         }
-        if real.is_symlink() {
-            let target = fs::read_link(&real)
-                .with_context(|| format!("reading the symlink {}", real.display()))?;
-            links.insert(real.clone(), target.clone());
-            real.pop();
-            real = find_links(&real.join(target), links)?;
-        }
+        Ok(real)
     }
-    Ok(real)
+
+    // Fails on a symlink loop, which we'd otherwise follow forever.
+    if let Err(e) = fs::canonicalize(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e).with_context(|| format!("resolving {}", path.display()));
+    }
+    follow(path, links)
 }
 
 /// Mounts everything. Runs in PID 1, before the command starts.
@@ -327,7 +363,6 @@ mod tests {
             ("/etc".into(), Access::Read),
             ("/usr".into(), Access::Write),
             ("/usr/bin".into(), Access::Read),
-            ("/usr/share".into(), Access::Write),
         ];
         assert_eq!(binds(&rules), expected);
     }
@@ -345,6 +380,7 @@ mod tests {
         let path = |name: &str| dir.join(name).display().to_string();
         let rules = FilesystemRules {
             read: vec![path("a"), path("broken"), path("c/missing")],
+            write: paths(&["."]),
             ..Default::default()
         };
 
@@ -360,19 +396,46 @@ mod tests {
     }
 
     #[test]
-    fn the_working_directory_is_always_writable() {
+    fn rejects_a_symlink_loop() {
+        let dir = env::temp_dir().join(format!("playard-loop-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        symlink("b", dir.join("a")).unwrap();
+        symlink("a", dir.join("b")).unwrap();
+
+        let result = find_links(&dir.join("a"), &mut BTreeMap::new());
+        fs::remove_dir_all(&dir).unwrap();
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("Too many levels of symbolic links"));
+    }
+
+    #[test]
+    fn the_profile_decides_access_to_the_working_directory() {
         let rules = FilesystemRules {
             read: paths(&["."]),
             ..Default::default()
         };
-        assert_eq!(binds(&rules), [("/usr/share".into(), Access::Write)]);
+        assert_eq!(binds(&rules), [("/usr/share".into(), Access::Read)]);
+
+        let rules = FilesystemRules {
+            read: paths(&["/usr"]),
+            ..Default::default()
+        };
+        assert_eq!(binds(&rules), [("/usr".into(), Access::Read)]);
+
+        let rules = FilesystemRules {
+            read: paths(&["/usr/bin"]),
+            ..Default::default()
+        };
+        let error = plan(&rules).unwrap_err().to_string();
+        assert!(error.contains("doesn't expose the working directory"));
     }
 
     #[test]
     fn write_wins_over_read_for_the_same_path() {
         let rules = FilesystemRules {
             read: paths(&["/etc"]),
-            write: paths(&["/etc"]),
+            write: paths(&["/etc", "."]),
             ..Default::default()
         };
         assert_eq!(plan(&rules).unwrap().binds[Path::new("/etc")], Access::Write);
@@ -382,7 +445,7 @@ mod tests {
     fn never_exposes_the_hosts_proc_or_tmp() {
         let rules = FilesystemRules {
             read: paths(&["/proc"]),
-            write: paths(&["/tmp"]),
+            write: paths(&["/tmp", "."]),
             ..Default::default()
         };
         assert_eq!(binds(&rules), [("/usr/share".into(), Access::Write)]);
@@ -393,9 +456,11 @@ mod tests {
         for path in ["/", "/usr/..", "/proc/sys"] {
             let rules = FilesystemRules {
                 read: paths(&[path]),
+                write: paths(&["."]),
                 ..Default::default()
             };
-            assert!(plan(&rules).is_err(), "{path}");
+            let error = plan(&rules).unwrap_err().to_string();
+            assert!(error.contains("can't expose"), "{path}");
         }
     }
 
@@ -412,9 +477,30 @@ mod tests {
     }
 
     #[test]
+    fn protects_paths_the_agent_could_change() {
+        let plan = plan(&FilesystemRules {
+            read: paths(&["/etc"]),
+            write: paths(&["."]),
+            ..Default::default()
+        })
+        .unwrap();
+        let check = |path: &str| plan.check_protected(Path::new(path));
+
+        // /usr/share is writable: it can't contain the path, be the path, or
+        // be inside it.
+        for path in ["/usr/share/a/b", "/usr/share", "/usr"] {
+            assert!(check(path).is_err(), "{path}");
+        }
+        for path in ["/usr/shared", "/usr/bin", "/etc/passwd"] {
+            assert!(check(path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
     fn hides_each_directory_only_once() {
         let rules = FilesystemRules {
             hide: paths(&["/usr/bin", "/etc", "/usr/share/../bin"]),
+            write: paths(&["."]),
             ..Default::default()
         };
         let expected = BTreeSet::from(["/etc".into(), "/usr/bin".into()]);

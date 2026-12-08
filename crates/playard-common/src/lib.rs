@@ -61,8 +61,7 @@ pub struct EnvRules {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilesystemRules {
-    /// Read-write access, in addition to the current directory (which is
-    /// always implicitly read-write - see design.md §5.1).
+    /// Read-write access. List "." to include the current directory.
     #[serde(default)]
     pub write: Vec<String>,
     /// Read-only access.
