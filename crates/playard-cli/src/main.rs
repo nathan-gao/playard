@@ -1,6 +1,7 @@
 //! `playard` - runs a command in a child process. The sandboxing around
 //! that child is added step by step in M1 (design.md §7.1).
 
+mod access;
 mod mounts;
 
 use anyhow::{Context, Result};
@@ -145,6 +146,10 @@ fn run_pid1(reader: &mut io::PipeReader, args: &[CString], plan: &MountPlan) -> 
     }
     if let Err(e) = bring_up_loopback() {
         exit_child(1, &format!("bringing up the loopback interface: {e}"));
+    }
+    // After the mounts: Landlock forbids any more of them.
+    if let Err(e) = access::restrict(plan) {
+        exit_child(1, &format!("setting up Landlock: {e:#}"));
     }
 
     // SAFETY: PID 1 is single-threaded, so the forked child can't inherit

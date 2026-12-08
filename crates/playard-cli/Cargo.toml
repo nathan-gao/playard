@@ -20,3 +20,5 @@ nix = { version = "0.29", features = ["fs", "mount", "poll", "process", "signal"
 # Raw syscall access, for the few calls nix doesn't wrap the way we need
 # (clone with namespace flags and no separate stack).
 libc = "0.2"
+# Safe wrapper around the Landlock system calls.
+landlock = "0.4.8"

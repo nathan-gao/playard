@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
@@ -169,8 +170,8 @@ impl Playground {
             cat > profile.yaml <<END
 static:
   filesystem:
-    read: [ /usr, /bin, /lib, /lib64, /etc/ld.so.cache, "$PWD/link", ../read ]
-    write: [ ., ../read/writable, ../write ]
+    read: [ /usr, /bin, /lib, /lib64, /etc/ld.so.cache, /proc, "$PWD/link", ../read ]
+    write: [ ., /tmp, ../read/writable, ../write ]
     devices: [ /dev/null ]
     hide: [ ../read/hidden/nested, ../read/hidden, ../write/hidden, ../missing ]
   syscalls:
@@ -303,13 +304,43 @@ fn warns_about_a_path_that_does_not_exist() {
 #[test]
 fn detaches_the_hosts_root() {
     let playground = Playground::new(test_dir("detached"));
-    let output = playground.inside("ls -A /");
-    assert!(output.status.success());
-    assert!(!stdout(&output).contains(".host"));
+    playground.assert_allowed("[ ! -e /.host ]");
 
     let output = playground.inside("cat /proc/self/mountinfo");
     assert!(output.status.success());
     assert!(!stdout(&output).contains("/.host"));
+}
+
+#[test]
+fn landlock_blocks_listing_the_root() {
+    // The new root exists, but isn't in the profile.
+    let playground = Playground::new(test_dir("landlock-root"));
+    playground.assert_blocked("ls /");
+}
+
+#[test]
+fn landlock_blocks_sockets_in_read_only_paths() {
+    if landlock_version() < 9 {
+        eprintln!("skipped: this kernel's Landlock doesn't cover sockets");
+        return;
+    }
+    let playground = Playground::new(test_dir("landlock-socket"));
+    let _read = UnixListener::bind(playground.dir.join("read/socket")).unwrap();
+    let _write = UnixListener::bind(playground.dir.join("write/socket")).unwrap();
+    let connect = |dir: &str| {
+        format!("python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"../{dir}/socket\")'")
+    };
+
+    // A read-only mount doesn't prevent this.
+    playground.assert_blocked(&connect("read"));
+    playground.assert_allowed(&connect("write"));
+}
+
+fn landlock_version() -> i64 {
+    const GET_VERSION: u32 = 1;
+    let (no_attributes, size) = (std::ptr::null::<libc::c_void>(), 0usize);
+    // SAFETY: with this flag, the kernel only returns a number.
+    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, no_attributes, size, GET_VERSION) }
 }
 
 #[test]

@@ -28,6 +28,8 @@ const DEV_LINKS: [(&str, &str); 4] = [
 pub enum Access {
     Read,
     Write,
+    /// Read, write and send commands to the device, but not replace it.
+    Device,
 }
 
 /// What to mount, worked out from the profile before anything is mounted.
@@ -37,6 +39,9 @@ pub struct MountPlan {
     /// The paths to expose. The map keeps them sorted, so a directory always
     /// comes before anything inside it.
     binds: BTreeMap<PathBuf, Access>,
+    /// The same for /proc and /tmp, if the profile lists them. These don't
+    /// come from the host.
+    own: BTreeMap<PathBuf, Access>,
     /// The symlinks to create, and what each one points to.
     links: BTreeMap<PathBuf, PathBuf>,
     /// The directories to replace with empty ones. The set keeps them sorted
@@ -67,12 +72,14 @@ impl MountPlan {
             binds.insert(path, Access::Write);
         }
         for path in resolve_all(&rules.devices, cwd, home)? {
-            binds.insert(path, Access::Write);
+            binds.insert(path, Access::Device);
         }
 
         // The sandbox gets its own /proc and /tmp, never the host's.
-        binds.remove(Path::new("/proc"));
-        binds.remove(Path::new("/tmp"));
+        let mut own = BTreeMap::new();
+        for path in ["/proc", "/tmp"] {
+            own.extend(binds.remove_entry(Path::new(path)));
+        }
         for path in binds.keys() {
             ensure!(
                 path != "/" && !path.starts_with("/proc"),
@@ -100,7 +107,12 @@ impl MountPlan {
         }
 
         let cwd = cwd.to_path_buf();
-        Ok(MountPlan { binds, links, hidden, cwd })
+        Ok(MountPlan { binds, own, links, hidden, cwd })
+    }
+
+    /// Every path the sandbox may use, and how.
+    pub fn accessible(&self) -> impl Iterator<Item = (&PathBuf, &Access)> {
+        self.binds.iter().chain(&self.own)
     }
 
     /// Fails if the sandbox could change what's at `path` on the host, which
@@ -359,7 +371,7 @@ mod tests {
             ..Default::default()
         };
         let expected = [
-            ("/dev/null".into(), Access::Write),
+            ("/dev/null".into(), Access::Device),
             ("/etc".into(), Access::Read),
             ("/usr".into(), Access::Write),
             ("/usr/bin".into(), Access::Read),
@@ -448,7 +460,12 @@ mod tests {
             write: paths(&["/tmp", "."]),
             ..Default::default()
         };
-        assert_eq!(binds(&rules), [("/usr/share".into(), Access::Write)]);
+        let plan = plan(&rules).unwrap();
+        assert_eq!(Vec::from_iter(plan.binds), [("/usr/share".into(), Access::Write)]);
+
+        // Their access is kept, for Landlock.
+        let expected = [("/proc".into(), Access::Read), ("/tmp".into(), Access::Write)];
+        assert_eq!(Vec::from_iter(plan.own), expected);
     }
 
     #[test]
