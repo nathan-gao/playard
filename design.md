@@ -186,12 +186,10 @@ above at all — purely additive.
 
 ### 5.1 Filesystem — minimal root and Landlock
 
-The governing principle is deny-by-default: cwd gets rw+create+remove,
-everything else gets nothing unless a profile entry grants it — but
-"nothing else" is the *policy*, not a claim that the shipped default
-profile (§6) grants literally nothing beyond cwd; it grants the minimum
-additional set that's actually needed to run anything at all (linker,
-libc, shell).
+The governing principle is deny-by-default: nothing is exposed unless a
+profile entry grants it. The shipped default profile (§6) grants the
+minimum that's actually needed to run anything at all (linker, libc,
+shell).
 
 | Question | Answered by |
 |---|---|
@@ -410,20 +408,20 @@ something answerable from the first line of output instead of a guess.
 
 ### 5.6 Profile integrity — the policy can't be inside its own blast radius
 
-`--profile` paths are resolved relative to cwd, and cwd is rw by
-default — so without a check, the agent could simply rewrite its own
+`--profile` paths are resolved relative to cwd, and the default profile
+makes cwd rw — so without a check, the agent could simply rewrite its own
 policy file mid-session. At startup:
 
-- Canonicalize the profile path (resolve symlinks) before using it for
-  anything else, so a symlink swap can't launder around the next check.
-- Refuse to start if **any `write` path is the canonicalized profile
-  path, or an ancestor of it, or an ancestor of (or equal to)
-  `~/.config/playard`** — one general check rather than two narrower
-  ones. This single rule also covers cwd `== $HOME` (an ancestor of
+- Resolve the profile path and `~/.config/playard`, noting every symlink
+  on the way: replacing one of those is as good as changing its target.
+- Refuse to start if **any `write` path contains, equals, or is inside
+  the resolved profile path, `~/.config/playard`, or one of those
+  symlinks** — one general check rather than several narrower ones. This
+  single rule also covers cwd `== $HOME` (an ancestor of
   `~/.config/playard`) and cwd `== /` (an ancestor of everything)
   automatically, with no special-casing needed for either.
-- An explicit override (`--allow-unsafe-cwd`) can bypass this for a
-  deliberate one-off; nothing bypasses it silently.
+- There is no override, and no masking of just the profile file, for now.
+  The fix is to keep the profile out of writable paths.
 
 ### 5.7 Named sockets and ambient credentials — gaps a destination-based model doesn't cover
 
@@ -746,7 +744,7 @@ be blocked if the seccomp filter went on too early:
       that the next substep needs. Doing all of this before the first
       bind mount guarantees that nothing is ever created on the host:
       so far, the new root and `/tmp` contain only tmpfs.
-   5. Bind-mount cwd and every `read`, `write` and `devices` path from
+   5. Bind-mount every `read`, `write` and `devices` path from
       the host's root, **shallowest path first**. Each `read` path is
       then made read-only, with everything below it, using
       `mount_setattr(2)`'s `AT_RECURSIVE`/`MOUNT_ATTR_RDONLY` (Linux
@@ -783,6 +781,8 @@ be blocked if the seccomp filter went on too early:
    - **cwd or a profile path is `/`**, which would replace the new root
      with the host's, **or is inside `/proc`**, which would expose the
      host's. cwd can't be `/proc` either.
+   - **cwd isn't exposed by the profile**, either directly or through a
+     path above it. The agent would have nowhere to start.
 6. Bring up `lo` in the new network namespace — it starts down.
 7. `landlock_restrict_self()`, **after** the mounts above are finalized:
    the ruleset has to describe the filesystem view that will actually
@@ -1104,12 +1104,6 @@ M1 is done when all of these pass, with the default profile from §6:
   implicitly zero) sees a mismatch and lets it through. Mask before
   comparing, not just for `TIOCSTI` but for any `ioctl` request-code
   check.
-- **§5.6 only checks ancestors, not descendants, of
-  `~/.config/playard`** — a `write` path that's *inside*
-  `~/.config/playard` (e.g. a profile pointing `write` at
-  `~/.config/playard/rules`) isn't caught by the current ancestor-based
-  rule at all, and is just as dangerous as the cases that rule already
-  covers. Needs the reverse check added alongside it.
 - **`hide` can't be applied to a regular file, only a directory** —
   the mechanism is an empty tmpfs over-mount (§5.1), and tmpfs can only
   mount onto a directory. M1's own default profile never hits this
