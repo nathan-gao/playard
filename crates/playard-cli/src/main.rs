@@ -112,8 +112,10 @@ fn clone_child() -> Result<libc::pid_t> {
     // The four zeros are `stack` (null: keep the current stack address, as
     // fork() does), then `parent_tid`, `child_tid` and `tls`, which are only
     // read with thread-related flags we don't pass. (aarch64 swaps the
-    // order of the last two; with all zeros it doesn't matter.)
-    let ret = unsafe { libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0) };
+    // order of the last two; with all zeros it doesn't matter.) They're
+    // `usize` because the kernel reads whole registers, and a plain `0`
+    // would only set the lower half.
+    let ret = unsafe { libc::syscall(libc::SYS_clone, flags, 0usize, 0usize, 0usize, 0usize) };
     if ret == -1 {
         return Err(std::io::Error::last_os_error()).context("clone");
     }
