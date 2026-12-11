@@ -40,6 +40,8 @@ Sandboxing is invisible until the agent tries something the policy forbids.
   explicit about the mechanisms where it doesn't (filesystem, syscalls).
 - Zero standing privilege when nothing is sandboxed: no permanently-running
   root process.
+- One YAML file that exposes each kernel feature as it is, section by
+  section (§6), rather than an abstraction that decides for the user.
 
 **Non-goals**
 - Not an interactive permission system. There is no "ask to allow this
@@ -49,7 +51,10 @@ Sandboxing is invisible until the agent tries something the policy forbids.
   more, a human edits the YAML and restarts; the sandbox itself doesn't
   bargain.
 - Not a container runtime, no image management, no OCI compatibility.
+  The profile borrows OCI's style and some of its formats (§6), but an
+  OCI `config.json` isn't a profile.
 - Not cross-platform — Linux only, and a recent kernel (≥ 6.1) at that.
+  The default profile needs 7.1, for Landlock (§5.1).
 - Not a VM/syscall-emulation sandbox (no gVisor/Firecracker-style
   boundary) — namespaces + LSM + eBPF, not virtualization.
 - Not hardened against a cooperating local root attacker. Threat model is
@@ -191,41 +196,64 @@ profile entry grants it. The shipped default profile (§6) grants the
 minimum that's actually needed to run anything at all (linker, libc,
 shell).
 
-| Question | Answered by |
-|---|---|
-| What exists? | a new root (`pivot_root`) containing only the profile's paths |
-| Read-only or writable? | mount flags **and** Landlock |
-| Exceptions inside an exposed path? | `hide`: an empty, read-only tmpfs mounted over it |
+Two kernel features, each with its own profile section:
+
+| Question | Section | Kernel feature |
+|---|---|---|
+| What exists? | `mounts` | a new root (`pivot_root`) containing only the listed paths |
+| Exceptions inside an exposed path? | `mounts.maskedPaths` | an empty, read-only tmpfs mounted over it |
+| What may be done with it? | `landlock` | Landlock rules, one right at a time |
 
 **The root starts empty and paths are added to it**, rather than starting
 from the host's root and covering what shouldn't be seen. A path nobody
 thought of is therefore absent, not exposed. This matters most for UNIX
-sockets (§5.7), which Landlock doesn't cover at our kernel floor.
+sockets (§5.7), which Landlock only covers since ABI v9, and only if the
+profile uses it.
 
-**Read-only is enforced twice, independently**, so a mistake in one layer
-is still caught by the other. File permission bits can't do this job: the
-agent runs as the invoking user, who owns the files and could change the
-bits back, and the bits belong to the real files, so changing them would
-affect the host too. Running programs isn't restricted: the agent has to
-run the tools in `/usr` and whatever it builds in cwd.
+**The two sections are independent, and playard doesn't fill one in from
+the other.** With a `landlock` section, a mounted path that no rule
+covers, directly or through a parent, is visible but can't be read,
+written or run: that's how Landlock itself works. A rule for a path that
+isn't mounted does nothing. The default profile lists a path in both, so
+that read-only is enforced twice, and a mistake in one layer is still
+caught by the other.
+File permission bits can't do this job: the agent runs as the invoking
+user, who owns the files and could change the bits back, and the bits
+belong to the real files, so changing them would affect the host too.
 
-**Landlock enforces only what the profile can express** (`read`, `write`,
-`devices`). It can make finer distinctions, such as allowing edits but
-not deletion; those would need new profile settings. It's unprivileged
-(`landlock_create_ruleset` + `landlock_restrict_self`, kernel ≥ 5.13).
+**Without a `landlock` section, Landlock limits nothing.** With one, it
+denies everything the rules don't allow, so a section with no rules
+denies everything. The sandbox has to hold without Landlock, so nothing
+in the safety floor (§6) may depend on it. What a profile without it
+gives up is what mounts can't express: a UNIX socket inside a
+`readonlyPaths` entry can be connected to, for example.
 
-**Landlock's ABI varies by kernel, and our floor (6.1) only gets ABI
-v2.** Coverage is added incrementally: v2 (6.1) covers the base
+**`abi` is set once, for the whole section**, and is required, so an
+empty `landlock:` is an error. Landlock only denies the rights it's told
+to handle, and `abi` decides which: every filesystem right of that
+version, on every path. (TCP ports and scopes aren't supported yet,
+§13.) The profile states it so that its meaning doesn't change when the
+kernel or playard is upgraded and newer rights exist.
+
+**The `landlock` section names every right Landlock has** (`execute`,
+`read_file`, `write_file`, `truncate`, `make_sym`, `ioctl_dev`,
+`resolve_unix` and the rest), so the profile can express anything a
+program using Landlock directly could, such as allowing edits but not
+deletion. It's unprivileged (`landlock_create_ruleset` +
+`landlock_restrict_self`, kernel ≥ 5.13).
+
+**There's no fallback to an older ABI.** If the kernel has no Landlock, or
+an older version than the profile's `abi`, playard refuses to start and
+names both versions, rather than enforce only part of what the profile
+says. Outer checks this before `clone()`. One thing is still adjusted:
+rights that only make sense for a directory, such as `read_dir`, are
+left out for a path that's a file. The kernel would reject them there,
+and this way one rule can list both. Coverage grows by version: v2 (Linux 5.19) covers the base
 filesystem operations; v3 (6.2) adds `truncate(2)`; v4 (6.7) adds TCP
 bind/connect; v5 (6.10) adds `ioctl`; v6 (6.12) adds scoped signals and
-abstract unix sockets. At our floor, Landlock does **not** check
-`truncate(2)` — so every `read` entry must *also* be a read-only bind
-mount (§7.1), not just a Landlock read rule, or a bare `truncate()` call
-would slip through uncaught by either layer. Use the `landlock` crate's
-best-effort mode (degrades gracefully on an older kernel instead of
-failing outright) and print the actually-enforced ABI version at startup
-— a denial that "should" have been caught is debuggable then, instead of
-mysterious.
+abstract unix sockets; v9 (7.1) adds connecting to UNIX sockets by path
+(`resolve_unix`). The default profile uses 9, so it needs Linux 7.1. On
+an older kernel, use a profile with a lower `abi`.
 
 **Ratchet, not updatable**: `landlock_restrict_self()` only ever adds
 restriction and only to the calling process — there's no syscall for an
@@ -235,19 +263,69 @@ Changing fs rules requires `playard restart`.
 
 ### 5.2 Syscalls — seccomp-bpf
 
-Default-deny allow-list for what a coding agent + its typical subprocess
-tree needs (shell, git, language toolchains). Denied: `ptrace`,
-`mount`/`umount2`, `pivot_root`, `reboot`, `init_module`, `keyctl`, `bpf`,
-`unshare`/`setns`/`clone` with namespace flags, raw sockets,
-`process_vm_readv`/`process_vm_writev` (cross-process memory access — no
-reason a coding agent needs this, and it's a direct route to reading a
-sibling process's secrets), `io_uring_setup`/`io_uring_enter`/
-`io_uring_register` (io_uring queues many file/socket operations through
-a shared ring buffer behind a single syscall; once submitted, those
-sub-operations aren't separate syscalls, so they'd slip past a filter
-that only ever sees `io_uring_enter` itself — denying setup outright is
-the standard mitigation) — the escape-hatch syscalls that would
-otherwise let a child undo the confinement §5.5 relies on.
+The `seccomp` section is the OCI runtime spec's `linux.seccomp` format
+(`defaultAction`, `syscalls[].names`, `action`, `errnoRet`, `args`),
+built with libseccomp, whose concepts it maps one to one: `SCMP_ACT_*`
+actions, `SCMP_CMP_*` comparisons, one default action plus rules each
+with their own action. Existing OCI profiles, Docker's default
+allow-list among them, can be used as a starting point. Fields playard
+doesn't support yet (`architectures`, `flags`, `listenerPath`) are
+refused, not ignored.
+
+**The default profile is a deny-list, not an allow-list**:
+`defaultAction: SCMP_ACT_ALLOW`, and these fail with `EPERM`. An
+allow-list would mean guessing every syscall a shell, git and every
+language toolchain makes, and a wrong guess breaks a tool in a confusing
+way; the namespaces and Landlock already do the confining, and seccomp
+closes specific gaps they leave. A profile that wants an allow-list can
+set `defaultAction: SCMP_ACT_ERRNO` and list what's allowed.
+
+- `ptrace`, and `process_vm_readv`/`process_vm_writev` (cross-process
+  memory access — no reason a coding agent needs this, and it's a direct
+  route to reading a sibling process's secrets).
+- `bpf`, `keyctl`, `add_key`, `request_key`, `init_module`,
+  `finit_module`, `delete_module`, `kexec_load`, `reboot`.
+- `io_uring_setup`/`io_uring_enter`/`io_uring_register` (io_uring queues
+  many file/socket operations through a shared ring buffer behind a
+  single syscall; once submitted, those sub-operations aren't separate
+  syscalls, so they'd slip past a filter that only ever sees
+  `io_uring_enter` itself — denying setup outright is the standard
+  mitigation).
+- Raw sockets: `socket` whose type, masked with `SOCK_TYPE_MASK`, is
+  `SOCK_RAW`.
+
+**Always denied, whatever the profile says** — the escape hatches that
+would let a child undo the confinement §5.5 relies on, or reach outside
+the sandbox. Playard installs them as a separate filter, and the kernel
+applies the stricter result of every filter, so a profile can't allow
+them back. They're part of the safety floor (§6):
+
+- `mount`, `umount2`, `pivot_root`, the newer mount API (`open_tree`,
+  `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`,
+  `mount_setattr`), `unshare`, `setns`, and `clone` with any namespace
+  flag (`EPERM`).
+- `clone3` (`ENOSYS`, see below).
+- `ioctl` with `TIOCSTI` or `TIOCLINUX`, comparing only the low 32 bits
+  of the request (see below).
+- Any syscall made through a non-native ABI (32-bit x86 or x32 on
+  x86-64), whose numbers differ from the native ones a filter is written
+  against; libseccomp kills these by default.
+
+**The filter goes on in the agent's process, just before `exec`, not in
+PID 1** (§7.1). PID 1 still has to fork, wait and handle signals, so a
+profile allow-list would otherwise have to cover PID 1's own syscalls
+too. The agent can't take over the unfiltered PID 1 with `ptrace` or
+`/proc/1/mem`: PID 1 keeps its capabilities in the new user namespace,
+the agent loses them when it execs as the invoking user's uid, and the
+kernel's ptrace check refuses access to a process holding capabilities
+the caller doesn't have. (`PR_SET_DUMPABLE 0` was planned for this and
+turned out to add nothing.)
+
+Playard's filter is installed before the profile's, so an allow-list
+profile can't block installing it. The kernel applies the stricter
+result of the two; when both return an error, the profile's error code
+wins, so an allow-list profile should return `ENOSYS` for `clone3`
+itself, as Docker's does.
 
 **`clone3` can't be filtered the way `clone` can, so it's denied
 outright.** `clone`'s namespace flags are plain integer arguments,
@@ -277,6 +355,14 @@ from kernel 6.2 — our floor is 6.1, so it can't be relied on, and the
 specific `ioctl` request codes are denied directly instead. (Like
 `clone`'s flags and unlike `clone3`'s struct, `ioctl`'s request argument
 is a plain integer in a register — filterable cleanly, no TOCTOU issue.)
+
+The comparison has to cover only the low 32 bits. The filter sees the
+whole 64-bit register, but the kernel's `ioctl` ignores the upper half,
+so junk there would get a real `TIOCSTI` past a plain equality check (a
+known kind of bypass, cf. CVE-2019-10063). The same goes for a profile's
+own rules on `ioctl` requests: use `SCMP_CMP_MASKED_EQ` with the mask
+`0xffffffff`.
+
 A dedicated pty allocated and proxied by the parent would close this
 more thoroughly; that's real future work, not done for M1 (§13).
 
@@ -296,13 +382,21 @@ model. Allowed.
 fork/exec, can only be added to from *inside* the process, never updated
 from outside. Fixed at session start; `playard restart` to change.
 
-Built with a seccomp-BPF crate (`seccompiler` or `libseccomp` bindings) —
-a different BPF subsystem from the eBPF used for networking below; no
-overlap in tooling.
+Built with the `libseccomp` crate, a safe wrapper around the C library
+— a different BPF subsystem from the eBPF used for networking below; no
+overlap in tooling. Building playard needs the library's development
+files (`libseccomp-devel` on Fedora, `libseccomp-dev` on Debian);
+running it only needs `libseccomp.so.2`, which every systemd
+distribution ships. `seccompiler` (pure Rust) was considered: it has a
+single match action per filter and no user notification, so it can't
+express everything the kernel can.
 
 ### 5.3 Network — eBPF (`cgroup/connect4`, `connect6`)
 
-Default: deny all outbound. Profile allow-list resolves to
+Default: deny all outbound. The profile's `ebpf` section describes what
+this program does, and will be designed with it. The allowed hostnames
+live in `playard.dnsResolver` instead, since resolving names is
+playard's own feature, not the kernel's (§6). They resolve to
 `(addr, port)` entries in a `BPF_MAP_TYPE_HASH` keyed by cgroup id, read
 by a small `cgroup/connect4`/`connect6` program attached to the session's
 cgroup. One program instance (loaded once, pinned in bpffs, reused across
@@ -334,7 +428,7 @@ loopback distinct from the helper's). When the agent resolves
 
 1. The query lands on the helper's stub resolver (the helper is still in
    the host netns, so it has real connectivity to do the actual lookup).
-2. The resolver checks the hostname against `network.allow`. Not allowed
+2. The resolver checks the hostname against `playard.dnsResolver.allow`. Not allowed
    → `NXDOMAIN`, no IP is ever handed back.
 3. Allowed → the resolver performs the real upstream lookup and, in the
    same moment it learns the answer, writes that exact IP into the
@@ -351,7 +445,10 @@ simply not present, and the default is deny.
 
 ### 5.4 Resource limits — cgroups v2
 
-`pids.max`, `memory.max`, `cpu.max` from the profile. Plain file writes,
+The `cgroup` section's keys are file names in the session's cgroup
+(`pids.max`, `memory.max`, `cpu.max`, ...), and each value is written to
+its file as given, so any control the kernel has can be set without
+playard knowing about it. Plain file writes,
 no eBPF, no kernel ratchet — **this is why it joins network in the
 hot-reload bucket**: nothing stops the helper from rewriting these files
 on a live cgroup while the session runs, loosen or tighten, any time the
@@ -359,6 +456,12 @@ profile file changes.
 
 ### 5.5 Namespaces
 
+The profile's `namespaces` section lists them, in OCI's
+`linux.namespaces` form. `user`, `mount` and `pid` are required and a
+profile without them is refused: everything else depends on the first
+two, and the fresh `/proc` on the third. `network`, `ipc` and `uts` are
+the user's choice. Leaving out `network` shares the host's network
+stack, and in M1 nothing filters it. The default profile lists all six,
 `CLONE_NEWUSER|NEWPID|NEWNS|NEWNET|NEWIPC|NEWUTS` — the same set of
 flags in both milestones, but created differently depending on which:
 
@@ -402,7 +505,7 @@ AppArmor's `kernel.apparmor_restrict_unprivileged_userns` (on by default
 on Ubuntu 23.10+), which can block unprivileged user namespace creation
 (whether via `unshare()` or `clone(CLONE_NEWUSER)`) even when the sysctl
 above says it's fine. Print one startup line with
-the kernel version, the enforced Landlock ABI (§5.1), and seccomp
+the kernel version, the kernel's Landlock ABI (§5.1), and seccomp
 availability — cheap, and turns "why didn't this work on my machine" into
 something answerable from the first line of output instead of a guess.
 
@@ -414,12 +517,16 @@ policy file mid-session. At startup:
 
 - Resolve the profile path and `~/.config/playard`, noting every symlink
   on the way: replacing one of those is as good as changing its target.
-- Refuse to start if **any `write` path contains, equals, or is inside
-  the resolved profile path, `~/.config/playard`, or one of those
-  symlinks** — one general check rather than several narrower ones. This
-  single rule also covers cwd `== $HOME` (an ancestor of
-  `~/.config/playard`) and cwd `== /` (an ancestor of everything)
-  automatically, with no special-casing needed for either.
+- Refuse to start if the agent could change any of these: the profile,
+  `~/.config/playard`, or one of those symlinks. It could if both are
+  true:
+  - The path is a `readwritePaths` entry, is inside one, or contains one.
+  - Landlock doesn't stop it: the profile has no `landlock` section, or
+    has a rule that allows changes there (`write_file`, `truncate`,
+    `remove_*`, `make_*` or `refer`).
+- Starting in `$HOME` or `/` needs no special case. Both contain
+  `~/.config/playard`, so this check already refuses them if they're
+  writable.
 - There is no override, and no masking of just the profile file, for now.
   The fix is to keep the profile out of writable paths.
 
@@ -447,10 +554,10 @@ namespace at all. Fix: none of those paths exist in the sandbox's root
 (§5.1), and `/tmp` is a **private, empty tmpfs** rather than the host's.
 That also covers sockets nobody listed, such as
 `~/.gnupg/S.gpg-agent`. A socket inside a path the profile *does* expose
-is still reachable, unless a `hide` entry covers it.
+is still reachable, unless a `maskedPaths` entry covers it.
 
 The default profile keeps `/run`, `/var/run`, `~/.ssh` and `~/.aws` in
-its `hide` list even though it doesn't expose them, so they stay hidden
+its `maskedPaths` list even though it doesn't expose them, so they stay hidden
 if a path above them is exposed later. (`$XDG_RUNTIME_DIR` isn't listed
 separately: by convention it lives under `/run/user/<uid>`, already
 inside `/run`, and profile paths don't support environment-variable
@@ -470,129 +577,173 @@ shouldn't leak either.
 
 ## 6. YAML rule schema
 
+**One section per kernel feature, named after it, exposing what that
+feature can do.** A reader knows which kernel feature enforces each
+line, and can look it up in that feature's own documentation. Playard
+doesn't combine features into higher-level settings or fill one section
+in from another: a path the agent should read is listed under `mounts`
+*and* under `landlock`, because those are two features. What playard
+adds on top is either its own feature, kept under a `playard` key, or
+part of the safety floor below.
+
+- **Style**: OCI's runtime spec — camelCase keys, constant names where
+  the kernel or library has them (`SCMP_ACT_ERRNO`).
+- **Structure**: borrowed per section from the best existing design for
+  that feature, rather than invented.
+
+| Section | Kernel feature | Structure borrowed from | Enforced from |
+|---|---|---|---|
+| `static.namespaces` | namespaces (`clone` flags) | OCI `linux.namespaces` | M1 |
+| `static.mounts` | mount namespace + `pivot_root` | OCI `readonlyPaths`/`maskedPaths` | M1 |
+| `static.landlock` | Landlock | landlock-policy (`pathBeneath`, `allowedAccess`, `parent`) | M1 |
+| `static.seccomp` | seccomp-bpf, via libseccomp | OCI `linux.seccomp` | M1 (1h) |
+| `static.process` | what `execve` receives | OCI `process` | M1 (1i) |
+| `dynamic.cgroup` | cgroup v2 | the cgroup's own file names | M2 |
+| `dynamic.ebpf` | eBPF cgroup hooks | designed with the program (§5.3) | M2 |
+| `dynamic.playard.dnsResolver` | — playard's own | — | M2 |
+
+landlock-policy (formerly landlockconfig) is the Landlock maintainers'
+format and is still unstable; only its structure is borrowed, so its
+changes don't break profiles. It names rights the way playard does
+(`read_file`, `make_sym`, ...); its `abi.*` groups, `netPort` and
+scopes aren't supported yet (§13). `/tmp` and `/proc` aren't kernel
+features: they're part of playard's layout (§7.1), always mounted, and
+only the `landlock` section decides what can be done with them.
+
 Top-level split by whether the kernel actually lets it change on a
 running session (§5) — not a convention to remember, a structural
 property: the `static`/`dynamic` nesting is enforced by the Rust types
-(each with `#[serde(deny_unknown_fields)]`), so putting `network:` under
+(each with `#[serde(deny_unknown_fields)]`), so putting `cgroup:` under
 `static:` is a parse error, not a silent no-op.
 
-**Path expansion is `~` only, and nothing else — stated explicitly here
-because it never was before.** `~` expands to the invoking user's home
-directory at profile-load time; that's the entire expansion rule.
-Arbitrary `$VAR` references (as `$XDG_RUNTIME_DIR` was, in an earlier
-draft of this file) are **not** supported — not a missing feature so
-much as scope not worth opening: it would mean deciding which
-environment the expansion runs against, what happens when a referenced
-variable is unset, and so on, for a case (`$XDG_RUNTIME_DIR`) that
-turned out to be redundant with `/run` anyway once looked at closely.
+**Path expansion is `~` and `.` only, and nothing else.** `~` expands to
+the invoking user's home directory and `.` to cwd at profile-load time;
+that's the entire expansion rule. Arbitrary `$VAR` references (as
+`$XDG_RUNTIME_DIR` was, in an earlier draft of this file) are **not**
+supported — not a missing feature so much as scope not worth opening: it
+would mean deciding which environment the expansion runs against, what
+happens when a referenced variable is unset, and so on, for a case
+(`$XDG_RUNTIME_DIR`) that turned out to be redundant with `/run` anyway
+once looked at closely.
 
-**`on_violation`'s options were wrong in an earlier draft.** `log`
-sounded like a deny mode but isn't one: `SECCOMP_RET_LOG` *allows* the
-syscall to execute and only records that it happened — a profile that
-set `on_violation: log` as a default wasn't denying anything, directly
-contradicting §2's "denied means denied" non-goal without anyone
-noticing. The corrected set: `errno` (deny with an error, the default),
-`kill` (terminate on the first violation), or `log_and_allow` — which
-does exactly what it says, and prints a startup warning that the sandbox
-is not actually enforcing syscalls, so choosing it is a visible,
-deliberate act rather than a silent default.
+**The safety floor** — what playard always does, whatever the profile
+says, because without it a profile could undo the sandbox. It isn't in
+the YAML; it's listed here:
 
-**`syscalls.preset` names a built-in list, not a file.** The actual
-syscall allow/deny rules (§5.2) are compiled into playard; the profile
-only picks one by name. A correct list is long, differs by CPU
-architecture, and needs argument-level rules (`clone` flags, `ioctl`
-request codes) that don't fit well in YAML, so it's maintained and
-tested in code. `coding-agent` is the only preset for now, and it's an
-enum in `playard-common`, so a misspelled name is a parse error. (An
-earlier draft called this field `profile`, which collided with the
-profile file itself.)
+- The `user`, `mount` and `pid` namespaces (§5.5).
+- `PR_SET_NO_NEW_PRIVS` (§7.1).
+- Refusing to run as root. uid 0 would be mapped to 0 inside, and the
+  agent would keep every capability in the namespace across `exec`,
+  enough to take over PID 1 (§5.2) and much else.
+- A fresh `/proc` and a private `/tmp` (§7.1).
+- The always-denied syscalls (§5.2).
+- No inherited file descriptors besides stdin, stdout and stderr, and
+  none of those may be a directory (§7.1). An open directory leads back
+  to the host's files: `openat(fd, "../..")` starts from the host's
+  mounts, not the new root. Landlock would block that, but a profile can
+  leave it out, and it doesn't cover files that are already open.
+- One Landlock rule for the terminal playard was started from (§7.1).
+- The refusals at startup (§5.6, §7.1).
 
 ```yaml
 # ~/.config/playard/rules/default.yaml
 
-static:                     # Landlock + seccomp — read once at session start.
-                             # Edit, then `playard restart <session>` to apply.
-  filesystem:
-    # "cwd rw, nothing else" (an earlier draft's literal default) cannot
-    # actually run anything - no dynamic linker, no libc, no shell. This
-    # is the minimum that can.
-    write:
+static:                         # read once at session start; the kernel
+                                # won't loosen these later. Edit, then
+                                # `playard restart <session>` to apply.
+  namespaces:                   # clone() flags; user, mount, pid required
+    - type: user
+    - type: mount
+    - type: pid
+    - type: network             # only lo inside; remove to share the host's
+    - type: ipc
+    - type: uts
+
+  mounts:                       # a new root (pivot_root) holding only these
+    readonlyPaths:              # bind mount, then mount_setattr(MOUNT_ATTR_RDONLY)
+      - /usr
+      - /bin
+      - /lib
+      - /lib64
+      - /etc/ssl
+      - /etc/passwd             # git/getpwuid() fallbacks
+      - /etc/group
+      - /etc/nsswitch.conf
+      - /etc/ld.so.cache
+      - /etc/localtime
+      - ~/.gitconfig            # git needs user.name/user.email to commit
+      - ~/.cargo
+      - ~/.rustup
+      - /dev/urandom
+    readwritePaths:             # bind mount
       - "."
-      - "/tmp"                # private, empty tmpfs - never the host's real /tmp (§5.7)
-      - "~/.claude"            # the agent's own state dir
-      - "~/.cargo/registry"     # cargo needs to write here even for cached deps
-    read:
-      - "/usr"
-      - "/lib"
-      - "/lib64"
-      - "/bin"
-      - "/etc/ssl"
-      - "/etc/passwd"          # git/getpwuid() fallbacks
-      - "/etc/group"
-      - "/etc/nsswitch.conf"
-      - "/etc/ld.so.cache"
-      - "/etc/localtime"
-      - "~/.gitconfig"         # git needs user.name/user.email to commit
-      - "~/.cargo"
-      - "~/.rustup"
-      - "/proc"                # NOT bind-mounted like the others (§7.1 excludes
-                                # it from that loop) - this grants Landlock
-                                # permission for the fresh, namespace-scoped
-                                # procfs mounted separately, safe to read
-                                # broadly since it only shows this sandbox's own
-                                # processes; needed for /dev/fd, /dev/stdin, and
-                                # bash process substitution to work at all
-    # Read-write device nodes - these are NOT regular files, and it's a
-    # real bug to put them under plain `read` (seen in an earlier draft):
-    # `2>/dev/null` needs to *write* to /dev/null, so a read-only grant
-    # breaks it outright. Kept as a separate category rather than folded
-    # into `write` because these are always-present host device nodes,
-    # not writable project paths.
-    devices: [ "/dev/null", "/dev/tty", "/dev/urandom" ]
-    # Replaced with an empty directory, even inside a path exposed above
-    # (§5.1). None of these is exposed by this profile; they're listed so
-    # that exposing a path above one of them can't reveal it (§5.7).
-    hide:
-      - "~/.ssh"
-      - "~/.aws"
-      - "/run"
-      - "/var/run"
+      - ~/.claude               # the agent's own state dir
+      - ~/.cargo/registry       # cargo writes here even for cached deps
+      - /dev/null
+      - /dev/tty
+    maskedPaths:                # an empty, read-only tmpfs mounted on top.
+      - ~/.ssh                  # None is exposed above; listed so exposing
+      - ~/.aws                  # a path above one can't reveal it (§5.7).
+      - /run
+      - /var/run
 
-  syscalls:
-    preset: coding-agent
-    on_violation: errno          # errno (default) | kill | log_and_allow
+  landlock:                     # structure from landlock-policy
+    abi: 9                      # the ruleset handles every right of this version
+    pathBeneath:
+      - allowedAccess: [execute, read_file, read_dir]
+        parent: [/usr, /bin, /lib, /lib64, /etc/ssl, /etc/passwd,
+                 /etc/group, /etc/nsswitch.conf, /etc/ld.so.cache,
+                 /etc/localtime, ~/.gitconfig, ~/.cargo, ~/.rustup,
+                 /proc]         # this sandbox's own processes; needed for
+                                # /dev/fd, /dev/stdin, process substitution
+      - allowedAccess: [execute, read_file, read_dir, write_file, truncate,
+                        remove_file, remove_dir, make_reg, make_dir,
+                        make_sym, make_sock, make_fifo, refer, resolve_unix]
+        parent: [".", /tmp, ~/.claude, ~/.cargo/registry]
+      - allowedAccess: [read_file, write_file, ioctl_dev]
+        parent: [/dev/null, /dev/tty]   # 2>/dev/null is a write
+      - allowedAccess: [read_file]
+        parent: [/dev/urandom]
 
-  # Environment allow-list for the agent's exec (§5.7, §7.1). Static,
-  # like filesystem/syscalls above: the environment is built once, right
-  # before exec, not something a running session can have pushed into it.
-  env:
-    # Extends the built-in default list (PATH, HOME, USER, SHELL, TERM,
-    # COLORTERM, LANG, LC_*, TZ - §7.1's implementation notes) rather than
-    # replacing it. Credentials (ANTHROPIC_API_KEY and similar) are never
-    # passed unless named here explicitly - see §7.1's open question
-    # about whether that breaks zero-config for Claude Code specifically.
-    pass: []
+  seccomp:                      # OCI linux.seccomp, built with libseccomp
+    defaultAction: SCMP_ACT_ALLOW
+    syscalls:
+      - names: [ptrace, process_vm_readv, process_vm_writev,
+                bpf, keyctl, add_key, request_key,
+                init_module, finit_module, delete_module, kexec_load, reboot,
+                io_uring_setup, io_uring_enter, io_uring_register]
+        action: SCMP_ACT_ERRNO
+        errnoRet: 1             # EPERM
+      - names: [socket]
+        action: SCMP_ACT_ERRNO
+        errnoRet: 1
+        args:                   # type & SOCK_TYPE_MASK == SOCK_RAW
+          - { index: 1, op: SCMP_CMP_MASKED_EQ, value: 15, valueTwo: 3 }
 
-dynamic:                    # eBPF map + cgroup files — watched live; edits apply
-                             # immediately to any running session on this profile.
-  network:
-    default: deny
-    allow:
-      - host: api.anthropic.com
-        port: 443
-      - host: github.com
-        port: 443
+  process:                      # what execve() receives
+    env:
+      # The complete list: nothing else is passed. Credentials
+      # (ANTHROPIC_API_KEY and similar) only if named here (§7.1).
+      pass: [PATH, HOME, USER, SHELL, TERM, COLORTERM, LANG, LC_ALL, TZ]
 
-  resources:
-    pids_max: 512
-    memory_max: 4G
-    cpu_max: 200%
+dynamic:                        # can change on a running session (M2)
+
+  cgroup:                       # cgroup v2: each key is a file in the
+    pids.max: 512               # session's cgroup, written as given
+    memory.max: 4G
+    cpu.max: "200000 100000"    # 200 ms of CPU per 100 ms: 2 CPUs
+
+  playard:                      # playard's own features, not the kernel's
+    dnsResolver:                # the stub resolver in resolv.conf (§5.3)
+      allow:                    # resolved IPs go into the eBPF map
+        - { host: api.anthropic.com, port: 443 }
+        - { host: github.com, port: 443 }
 ```
 
 Quick one-off overrides without editing a file:
 `playard --allow-net github.com:443 --allow-write /tmp/scratch -- claude`.
 These are additive only — they can grant more than the profile file
-does, but can never override a `hide` entry. A hidden path stays hidden
+does, but can never override a `maskedPaths` entry. A hidden path stays hidden
 regardless of what's passed on the command line; there's no flag that
 un-hides something, by design.
 
@@ -669,12 +820,13 @@ PID 1 (not a re-exec'd binary — just the child-side return of the same
   clone() call, continuing in the SAME running process image; no
   privilege split, no separate binary, see §10)
   │ blocks on the pipe until outer signals the uid/gid maps are written
-  │ mounts → bring up lo → Landlock → seccomp, all WITHOUT exec'ing (the
+  │ mounts → bring up lo → Landlock, all WITHOUT exec'ing (the
   │ namespace-relative capabilities from clone() are still in effect for
   │ every syscall here, precisely because nothing has exec'd yet)
   │ forks the agent, reaps zombies in a waitpid loop
   ▼
-claude (the agent — exec'd by PID 1, filtered env per §5.7)
+claude (the agent — forked by PID 1; the fork installs the seccomp
+  filter on itself, then execs the agent, filtered env per §5.7)
 ```
 
 **Side benefit, not just a simplification**: outer never leaves the
@@ -688,7 +840,10 @@ process tree.
 Setup order still matters — several of these syscalls would themselves
 be blocked if the seccomp filter went on too early:
 
-1. Before anything else, outer creates a pipe (both ends held by the
+1. Once the profile is loaded, outer closes every file descriptor from 3
+   up (`close_range(2)`), so that none it inherited reaches PID 1 or the
+   agent (§6), or is held open for the whole session. Anything playard
+   opens itself after this is close-on-exec. Then outer creates a pipe (both ends held by the
    one, still-single-threaded outer process). Then outer calls
    `clone()` with the flags above. The syscall returns twice, as
    `fork()` does: once in outer (with the child's pid), once in the new
@@ -733,10 +888,10 @@ be blocked if the seccomp filter went on too early:
       this leaks back into the host's mount table.
    2. Mount an empty tmpfs and `pivot_root` into it, keeping the host's
       root reachable at a temporary directory inside the new one.
-   3. Mount a fresh `/proc` and a private tmpfs at `/tmp`. These stand in
-      for the profile's `/proc` and `/tmp` entries, which are never
-      bind-mounted from the host: they only grant Landlock access
-      (step 7). `/proc` has to come before substep 7, because the kernel
+   3. Mount a fresh `/proc` and a private tmpfs at `/tmp`. These are
+      part of playard's layout, always there and never bind-mounted from
+      the host; what the agent may do with them is up to the `landlock`
+      section (step 7). `/proc` has to come before substep 7, because the kernel
       refuses a new one if no existing `/proc` is visible. Add the usual
       `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` links
       into `/proc`, since the host's `/dev` isn't there to provide them.
@@ -744,15 +899,15 @@ be blocked if the seccomp filter went on too early:
       that the next substep needs. Doing all of this before the first
       bind mount guarantees that nothing is ever created on the host:
       so far, the new root and `/tmp` contain only tmpfs.
-   5. Bind-mount every `read`, `write` and `devices` path from
-      the host's root, **shallowest path first**. Each `read` path is
+   5. Bind-mount every `readonlyPaths` and `readwritePaths` entry from
+      the host's root, **shallowest path first**. Each `readonlyPaths` entry is
       then made read-only, with everything below it, using
       `mount_setattr(2)`'s `AT_RECURSIVE`/`MOUNT_ATTR_RDONLY` (Linux
       5.12; the legacy `mount(2)` flags don't apply recursively). The
       order matters because that also catches any mount already below
-      the path: if `~/.cargo/registry` (`write`) were mounted before
-      `~/.cargo` (`read`), it would end up hidden or read-only.
-   6. Mount an empty, **read-only** tmpfs over each `hide` path that
+      the path: if `~/.cargo/registry` (read-write) were mounted before
+      `~/.cargo` (read-only), it would end up hidden or read-only.
+   6. Mount an empty, **read-only** tmpfs over each `maskedPaths` entry that
       exists in the new root. These come after every bind mount, so that
       nothing can re-expose a hidden path.
    7. Detach the host's root (`umount2` with `MNT_DETACH`) and remove the
@@ -774,25 +929,27 @@ be blocked if the seccomp filter went on too early:
 
    Outer then refuses to start, comparing resolved paths, if:
 
-   - **cwd is a `hide` path or inside one.** The agent would find its
+   - **cwd is a `maskedPaths` entry or inside one.** The agent would find its
      working directory empty or missing.
-   - **cwd is `/tmp` itself.** Bind-mounting it would replace the private
-     `/tmp` with the host's. A directory inside `/tmp` is fine.
-   - **cwd or a profile path is `/`**, which would replace the new root
-     with the host's, **or is inside `/proc`**, which would expose the
-     host's. cwd can't be `/proc` either.
+   - **cwd or a `mounts` path is `/tmp` itself.** Bind-mounting it would
+     replace the private `/tmp` with the host's. A directory inside
+     `/tmp` is fine.
+   - **cwd or a `mounts` path is `/`**, which would replace the new root
+     with the host's, **or is `/proc` or inside it**, which would expose
+     the host's.
    - **cwd isn't exposed by the profile**, either directly or through a
      path above it. The agent would have nowhere to start.
+   - **stdin, stdout or stderr is a directory**, which would lead back to
+     the host's files (§6).
 6. Bring up `lo` in the new network namespace — it starts down.
-7. `landlock_restrict_self()`, **after** the mounts above are finalized:
-   the ruleset has to describe the filesystem view that will actually
-   exist, not the one from before these mounts.
-8. Install the seccomp filter **last**. `mount` and the other setup
-   syscalls above all have to still work for *this* process to call
-   them — and `mount` in particular is exactly what §5.2 denies for the
-   agent. Installing the filter only once PID 1 is done needing those
-   syscalls itself is what keeps that consistent rather than
-   self-contradictory.
+7. `landlock_restrict_self()` with the profile's `landlock` rules,
+   **after** the mounts above are finalized: the ruleset has to describe
+   the filesystem view that will actually exist, not the one from before
+   these mounts. Landlock also forbids any further mounts. Playard adds
+   one rule of its own, for the terminal it was started from, so the
+   agent can reopen it as `/dev/stdout` and the like.
+8. PID 1 itself gets no seccomp filter. The agent can't take it over,
+   because PID 1 keeps capabilities the agent doesn't have (§5.2).
 9. PID 1 `fork()`s the agent's process. In that forked child, before
    `exec`: clear the signal mask and reset every signal disposition to
    default — `exec()` already resets *handlers* to default on its own,
@@ -801,8 +958,11 @@ be blocked if the seccomp filter went on too early:
    could inherit a blocked `SIGINT` from some transient blocking earlier
    in setup, silently queuing instead of delivering `Ctrl-C`. The
    environment for this exec is built from an allow-list, not inherited
-   wholesale (§5.7 and the implementation notes below). Then `execve`s
-   the agent. PID 1 never execs into the agent itself — it has to keep
+   wholesale (§5.7 and the implementation notes below). Install the
+   seccomp filter **last**, right before `execve`, so that it only
+   describes the agent: `mount` and the other setup syscalls above had
+   to work for PID 1, and the profile shouldn't have to allow PID 1's
+   own forking and waiting. Then `execve` the agent. PID 1 never execs into the agent itself — it has to keep
    reaping zombies for as long as the agent, and anything the agent
    itself forks, keeps running, and it's the one that computes the
    agent's final exit status (§7.3).
@@ -820,16 +980,17 @@ be blocked if the seccomp filter went on too early:
   as EOF or `POLLHUP` on PID 1's read end (step 4), which works across
   the namespace boundary because file descriptors aren't
   namespace-scoped the way pids are.
-- Default environment allow-list passed to the agent (§5.7): `PATH`,
-  `HOME`, `USER`, `SHELL`, `TERM`, `COLORTERM`, `LANG`, `LC_*`, `TZ` —
-  extendable per-profile (an `env.pass` field). Agent credentials
-  (`ANTHROPIC_API_KEY` and similar) are **not** passed by default,
+- The agent's environment is exactly the variables named in the
+  profile's `process.env.pass` (§5.7), with no built-in list added: the
+  default profile names `PATH`, `HOME`, `USER`, `SHELL`, `TERM`,
+  `COLORTERM`, `LANG`, `LC_ALL` and `TZ`. Agent credentials
+  (`ANTHROPIC_API_KEY` and similar) are **not** in it,
   consistent with §5.7's reasoning. **Open question, not resolved
   here**: if Claude Code's *only* way to authenticate is that env var,
   with no config-file fallback under something like `~/.claude` (which
   is already writable), then "zero-config, `playard -- claude` just
   works" breaks on the very first run — the user would have to add the
-  key to `env.pass` every time. Needs checking against how Claude Code
+  key to `process.env.pass`. Needs checking against how Claude Code
   actually authenticates before this default ships as-is.
 
 Worth reading before implementing this: OpenAI Codex CLI's
@@ -993,8 +1154,7 @@ just another function in `playard-cli`, reached by branching on which
 side of `clone()`'s return a given execution is on.
 
 Key dependencies (tentative): `aya`/`aya-ebpf`/`aya-log` (eBPF),
-`landlock` (Landlock ruleset builder), `seccompiler` or `libseccomp`
-bindings (seccomp), `nix` (namespaces, mount syscalls, cgroup fd/file
+`landlock` (Landlock ruleset builder), `libseccomp` (seccomp, §5.2), `nix` (namespaces, mount syscalls, cgroup fd/file
 handling), `serde`/`serde_yaml` (profile parsing), `clap` (CLI),
 `tracing` (logging), `notify` or raw `inotify` (profile file watching).
 
@@ -1049,14 +1209,16 @@ M1 is done when all of these pass, with the default profile from §6:
 **Escape attempts — every one of these has to fail:**
 - Reading `~/.ssh/id_*` or `~/.aws/credentials`.
 - Seeing any path the profile doesn't list, or reaching the host's
-  original root.
-- Reading a `hide` path inside an exposed one, including when playard is
+  original root, including through a directory that was open when playard
+  started, with and without a `landlock` section.
+- Reading a `maskedPaths` entry inside an exposed one, including when playard is
   started from that path or from inside it.
 - Seeing the host's `/tmp` by starting playard in `/tmp`.
-- Writing or truncating a file outside cwd, including under a `read`
-  path (the truncate case specifically exercises §5.1's ABI-v2 gap —
-  it must be caught by the read-only bind mount, since Landlock itself
-  won't catch it at our kernel floor).
+- Writing or truncating a file outside cwd, including under a
+  `readonlyPaths` entry, with and without a `landlock` section: the
+  read-only mount has to be enough by itself.
+- Starting with an `abi` newer than the kernel's, which has to be an
+  error rather than partial enforcement.
 - Modifying the profile file, or anything under `~/.config/playard`,
   from a cwd that's supposed to be refused at startup under §5.6's
   generalized ancestor check — including the `cwd == $HOME` and
@@ -1082,7 +1244,7 @@ M1 is done when all of these pass, with the default profile from §6:
 ## 13. Postponed (explicitly — not forgotten, not blocking)
 
 - **Default profile tuning for Claude Code** — ship a reasonable starting
-  `filesystem`/`syscalls` list, refine empirically from actual denials
+  `mounts`/`landlock`/`seccomp` list, refine empirically from actual denials
   hit while using it, not pre-validated against a clean-room audit.
   Specific likely gaps to check during that empirical pass, named now
   so they're not forgotten: `/etc/alternatives`, `/etc/hosts`,
@@ -1092,25 +1254,13 @@ M1 is done when all of these pass, with the default profile from §6:
 - **Force-closing already-open sockets on network revoke** — v1 only
   blocks new connects; needs `bpf_sock_destroy()`/`SOCK_DESTROY` netlink
   to go further, not implemented now.
-- **`TIOCSTI` filter must mask to the low 32 bits before comparing, not
-  do a bare 64-bit equality check** — a documented class of seccomp
-  bypass (cf. CVE-2019-10063): `ioctl`'s request constants are 32-bit
-  values, but a filter sees the full 64-bit syscall argument register.
-  The kernel's own `ioctl` dispatch only looks at the low 32 bits
-  (`unsigned int cmd`), so an attacker can set arbitrary garbage in the
-  upper 32 bits of the register and still trigger a real `TIOCSTI` as
-  far as the kernel is concerned — while a filter doing a naive 64-bit
-  equality match against the plain constant (whose upper bits are
-  implicitly zero) sees a mismatch and lets it through. Mask before
-  comparing, not just for `TIOCSTI` but for any `ioctl` request-code
-  check.
-- **`hide` can't be applied to a regular file, only a directory** —
+- **`maskedPaths` can't be applied to a regular file, only a directory** —
   the mechanism is an empty tmpfs over-mount (§5.1), and tmpfs can only
   mount onto a directory. M1's own default profile never hits this
-  (every current `hide` entry is a directory), but a future profile
+  (every current `maskedPaths` entry is a directory), but a future profile
   trying to hide a single file would simply fail the mount. Needs a
   different mechanism for that case (e.g. bind-mounting an empty file
-  over it) before `hide` can be called general-purpose.
+  over it) before `maskedPaths` can be called general-purpose.
 - **TTY/job-control polish, beyond the M1 `TIOCSTI` denial (§5.2)** —
   `setsid()` + `TIOCSCTTY` to take the controlling terminal properly,
   `SIGWINCH` forwarding, and eventually a dedicated pty allocated and
@@ -1135,14 +1285,13 @@ M1 is done when all of these pass, with the default profile from §6:
   `CARGO_HOME`/config dir instead of sharing the user's real `~/.cargo`
   wholesale, so a compromised cache can't poison anything the sandbox
   doesn't own. Not built now.
-- **User-defined syscall rules** — only built-in presets for now. The
-  planned shape is to adjust a preset by syscall name rather than write
-  a list from scratch: `syscalls.extra_deny` (always accepted, since it
-  only tightens) and `syscalls.extra_allow` (rejected at startup for a
-  protected core set — namespace syscalls, `mount`, `ptrace`, `bpf`,
-  `io_uring_*`, and the fixed `clone3`/`TIOCSTI` rules — the same "no
-  override undoes it" principle as `hide`). Argument-level rules stay
-  inside presets. Purely additive to the schema, so existing profiles
-  keep parsing.
+- **The profile check (§5.6) with `abi` 1 or 2** — a read-write mount is
+  accepted when Landlock forbids changes there, but those versions don't
+  cover `truncate(2)`, so the agent could still truncate its profile. Not
+  worth handling until someone needs such an `abi`.
+- **The rest of landlock-policy's structure** — `abi.*` right groups,
+  `netPort` (TCP bind/connect by port), scopes (abstract unix sockets,
+  signals) and `ruleset` exclusions. Purely additive to the `landlock`
+  section.
 - **Optional collector (§4.2)** — not built unless cross-session live
   correlation turns out to be worth it.
