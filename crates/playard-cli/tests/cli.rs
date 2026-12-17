@@ -312,6 +312,41 @@ fn detaches_the_hosts_root() {
 }
 
 #[test]
+fn does_not_pass_on_open_files() {
+    let playground = Playground::new(test_dir("open-files"));
+    // `script` can use whatever `redirect` opens, unless playard closes it.
+    let run = |script: &str, redirect: &str| {
+        let playard = env!("CARGO_BIN_EXE_playard");
+        let command = format!("{playard} --profile ../profile.yaml -- sh -c '{script}' {redirect}");
+        playground.outside(&command)
+    };
+
+    // As stdin, it's meant for the command.
+    assert_eq!(stdout(&run("cat", "< ../unlisted/file")), "data");
+    let output = run("cat <&7", "7< ../unlisted/file");
+    assert!(!output.status.success());
+    assert_eq!(stdout(&output), "");
+
+    assert!(run("[ ! -e /proc/self/fd/7 ]", "7< ../unlisted").status.success());
+}
+
+#[test]
+fn refuses_a_directory_as_stdin_stdout_or_stderr() {
+    let playground = Playground::new(test_dir("open-directory"));
+    let playard = env!("CARGO_BIN_EXE_playard");
+    for (fd, name) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] {
+        let script = format!("{playard} --profile ../profile.yaml -- touch started {fd}< .");
+        let output = playground.outside(&script);
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(!playground.dir.join("project/started").exists(), "{name}");
+        // There's nowhere to print it if stderr is the directory.
+        if name != "stderr" {
+            assert!(stderr(&output).contains(&format!("{name} can't be a directory")));
+        }
+    }
+}
+
+#[test]
 fn landlock_blocks_listing_the_root() {
     // The new root exists, but isn't in the profile.
     let playground = Playground::new(test_dir("landlock-root"));

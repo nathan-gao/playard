@@ -4,13 +4,14 @@
 mod access;
 mod mounts;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use mounts::MountPlan;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::prctl;
 use nix::sys::signal::Signal;
+use nix::sys::stat::{SFlag, fstat};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Gid, Pid, Uid, fork, getgid, getuid};
 use playard_common::Profile;
@@ -60,8 +61,30 @@ fn main() -> Result<()> {
         plan.check_protected(&cwd.join(path))?;
     }
 
+    close_inherited_files()?;
+
     let code = run(&cli.command, &plan)?;
     std::process::exit(code);
+}
+
+/// Closes everything playard inherited except stdin, stdout and stderr, and
+/// refuses those if they're directories. The sandbox doesn't limit what's
+/// already open, and an open directory leads to the rest of the host's files
+/// by way of `..` (design.md §6).
+fn close_inherited_files() -> Result<()> {
+    for (fd, name) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] {
+        let mode = fstat(fd).with_context(|| format!("checking {name}"))?.st_mode;
+        let kind = SFlag::from_bits_truncate(mode) & SFlag::S_IFMT;
+        ensure!(kind != SFlag::S_IFDIR, "{name} can't be a directory");
+    }
+
+    // SAFETY: playard has nothing of its own open yet, so this can't close
+    // something that's still in use.
+    let ret = unsafe { libc::close_range(3, libc::c_uint::MAX, 0) };
+    if ret == -1 {
+        return Err(io::Error::last_os_error()).context("closing inherited files");
+    }
+    Ok(())
 }
 
 /// Runs `command` in a child process and returns the exit code playard
