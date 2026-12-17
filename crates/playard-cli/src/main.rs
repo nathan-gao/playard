@@ -13,7 +13,7 @@ use nix::sys::prctl;
 use nix::sys::signal::Signal;
 use nix::sys::stat::{SFlag, fstat};
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{ForkResult, Gid, Pid, Uid, fork, getgid, getuid};
+use nix::unistd::{ForkResult, Gid, Pid, Uid, fork, geteuid, getgid, getuid};
 use playard_common::Profile;
 use std::env;
 use std::ffi::CString;
@@ -44,6 +44,9 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    refuse_root(getuid())?;
+    // Different if the playard binary is setuid.
+    refuse_root(geteuid())?;
 
     let profile = match &cli.profile {
         Some(path) => Profile::load_file(path)
@@ -65,6 +68,14 @@ fn main() -> Result<()> {
 
     let code = run(&cli.command, &plan)?;
     std::process::exit(code);
+}
+
+/// The command gets the same uid inside the sandbox. Any other user loses
+/// their capabilities there when the command starts, but root keeps them, and
+/// could use them to take over PID 1 (design.md §6).
+fn refuse_root(uid: Uid) -> Result<()> {
+    ensure!(!uid.is_root(), "playard can't run as root");
+    Ok(())
 }
 
 /// Closes everything playard inherited except stdin, stdout and stderr, and
@@ -299,6 +310,12 @@ fn exit_code(status: WaitStatus) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_root() {
+        assert!(refuse_root(Uid::from_raw(0)).is_err());
+        assert!(refuse_root(Uid::from_raw(1000)).is_ok());
+    }
 
     #[test]
     fn released_while_outer_is_alive() {
